@@ -62,6 +62,7 @@ var indexExts = []string{".html", ".htm", ".md", ".ogdl", ".txt"}
 // each the order above applies; an unlisted extension still qualifies, last,
 // so a lone index.json keeps working.
 func indexRank(name string) int {
+	name = strings.ToLower(name) // README.md counts as readme.md
 	base := 0
 	switch {
 	case strings.HasPrefix(name, "index."):

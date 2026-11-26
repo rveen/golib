@@ -3,11 +3,13 @@ package fn
 import (
 	"errors"
 	"fmt"
+	"html"
 	"log"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/rveen/ogdl/v2"
 )
@@ -203,48 +205,141 @@ func (fn *FNode) svnDir() error {
 	g = g.Lookup("lists.list")
 	dd := ogdl.New(nil)
 
-	path = fn.Path // save path, restore later in case of index.* or readme.*
-	mode := 0      // 1: index, 2: readme
+	// Pick this directory's index.* or readme.* (any case, e.g. README.md),
+	// with the same ranking as on the plain file system. It must be chosen
+	// before walking the list: 'svn list' sorts by byte order, so README.md
+	// comes before index.md.
+	index := ""
+	bestRank := -1
+	for _, e := range g.Out {
+		if e.ThisString() != "entry" || e.Node("@kind").String() == "dir" {
+			continue
+		}
+		name := e.Node("name").String()
+		if rank := indexRank(name); rank >= 0 && (index == "" || rank < bestRank) {
+			index, bestRank = name, rank
+		}
+	}
+
+	type entryRev struct {
+		node *ogdl.Node
+		rev  string
+	}
+	var pending []entryRev      // entries waiting for their commit message
+	var revs []string           // distinct revisions, in order of appearance
+	msgs := map[string]string{} // revision -> message
+	now := time.Now()
 
 	for _, e := range g.Out {
 		if e.ThisString() != "entry" {
 			continue
 		}
 		fileName := e.Node("name").String()
-
-		// Check if there is a index or readme file in this directory
-		if strings.HasPrefix(fileName, "index.") {
-			mode = 1
-			fn.Path += "/" + fileName
-			fn.Type = fileType(fileName)
-			continue // do not add to dir list
-		} else if strings.HasPrefix(fileName, "readme.") {
-			if mode != 1 {
-				mode = 2
-				fn.Path += "/" + fileName
-				fn.Type = fileType(fileName)
-				continue // do not add to dir list
-			}
+		if fileName == index {
+			continue // shown as the page content, not in the list
 		}
 
-		// Add to directory list (if not index or readme)
 		d := dd.Add(fileName)
 		d.Add("name").Add(fileName)
 		if e.Node("@kind").String() == "dir" {
 			d.Add("type").Add("dir")
 		} else {
 			d.Add("type").Add("file")
+			d.Add("size").Add(e.Node("size").String())
+		}
+
+		// Last commit that touched this entry
+		c := e.Node("commit")
+		if c == nil {
+			continue
+		}
+		rev := c.Node("@revision").String()
+		d.Add("revision").Add(rev)
+		d.Add("author").Add(c.Node("author").String())
+		if t, err := time.Parse(time.RFC3339Nano, c.Node("date").String()); err == nil {
+			d.Add("date").Add(t.Local().Format("2006-01-02"))
+			d.Add("age").Add(ago(t, now))
+		}
+		if rev != "" {
+			if _, ok := msgs[rev]; !ok {
+				msgs[rev] = ""
+				revs = append(revs, rev)
+			}
+			pending = append(pending, entryRev{d, rev})
 		}
 	}
 
-	if mode > 0 {
+	// Commit messages are not part of 'svn list': fetch them for all the
+	// revisions seen above with one 'svn log' call. Not fatal if it fails.
+	if len(revs) > 0 {
+		fn.svnMessages(revs, msgs)
+		for _, p := range pending {
+			p.node.Add("msg").Add(msgs[p.rev])
+		}
+	}
+
+	if index != "" {
 		// Read content of index.* or readme.*
+		path := fn.Path
+		fn.Path += "/" + index
+		fn.Type = fileType(index)
 		fn.svnFile()
 		fn.Path = path
 	}
 
 	fn.Data = dd
 	return nil
+}
+
+// svnMessages fills msgs with the commit message of each revision in revs,
+// using a single 'svn log -c r1,r2,...' on the repository root. Only the first
+// line of each message is kept, HTML-escaped, since it goes directly into
+// directory listing templates.
+func (fn *FNode) svnMessages(revs []string, msgs map[string]string) {
+	b, err := exec.Command("svn", "log", "--xml", "-c", strings.Join(revs, ","), "file:///"+fn.Root).Output()
+	if err != nil {
+		log.Printf("svnMessages: %v", err)
+		return
+	}
+	g := fromXML(b).Node("log")
+	if g == nil {
+		return
+	}
+	for _, n := range g.Out {
+		if n.ThisString() != "logentry" {
+			continue
+		}
+		msg := strings.TrimSpace(n.Node("msg").String())
+		if i := strings.IndexByte(msg, '\n'); i != -1 {
+			msg = strings.TrimSpace(msg[:i])
+		}
+		msgs[n.Node("@revision").String()] = html.EscapeString(msg)
+	}
+}
+
+// ago returns a short, GitHub-like relative time ("3 days ago").
+func ago(t, now time.Time) string {
+	d := now.Sub(t)
+	unit := func(n int, s string) string {
+		if n == 1 {
+			return "1 " + s + " ago"
+		}
+		return strconv.Itoa(n) + " " + s + "s ago"
+	}
+	switch {
+	case d < time.Minute:
+		return "just now"
+	case d < time.Hour:
+		return unit(int(d.Minutes()), "minute")
+	case d < 24*time.Hour:
+		return unit(int(d.Hours()), "hour")
+	case d < 30*24*time.Hour:
+		return unit(int(d.Hours()/24), "day")
+	case d < 365*24*time.Hour:
+		return unit(int(d.Hours()/(24*30)), "month")
+	default:
+		return unit(int(d.Hours()/(24*365)), "year")
+	}
 }
 
 func (fn *FNode) svnLog() error {
