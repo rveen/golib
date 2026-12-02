@@ -9,7 +9,7 @@ require (
 	github.com/richardlehane/mscfb v1.0.7
 	github.com/rveen/ogdl/v2 v2.2.0
 	github.com/tetratelabs/wazero v1.12.0
-	github.com/xuri/excelize/v2 v2.10.1
+	github.com/xuri/excelize/v2 v2.11.0
 	golang.org/x/text v0.39.0
 )
 
