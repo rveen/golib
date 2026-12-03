@@ -1,7 +1,9 @@
 package fn
 
 import (
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -137,5 +139,48 @@ func TestSvnLogHistory(t *testing.T) {
 	}
 	if got := fnode.Data.Node("log").Node("logentry").Node("@revision").String(); got != "2" {
 		t.Errorf("log of deleted path: revision %q\n%s", got, fnode.Data.Text())
+	}
+}
+
+// A path continuing into a document in SVN addresses a section of it. The
+// navigation used to walk on into the document as if it were a directory.
+func TestSvnDocumentSection(t *testing.T) {
+	repo := svnRepo(t, "a.txt")
+	doc := filepath.Join(t.TempDir(), "doc.md")
+	if err := os.WriteFile(doc, []byte("# Handbook\n\n## cap1\n\nFirst chapter.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("svn", "import", "-q", "-m", "doc", doc, "file://"+repo+"/doc.md").CombinedOutput(); err != nil {
+		t.Fatalf("svn import: %v\n%s", err, out)
+	}
+
+	fnode := New(repo)
+	if err := fnode.svnGet("doc.md/handbook/cap1"); err != nil {
+		t.Fatal(err)
+	}
+	if fnode.Type != "document" || !strings.Contains(fnode.Document.Html(), "First chapter") {
+		t.Errorf("type %q section %q", fnode.Type, fnode.Document.Html())
+	}
+}
+
+// repo@rev: a revision on the repository's own path segment.
+func TestSvnRevisionOnRepoSegment(t *testing.T) {
+	repo := svnHistoryRepo(t)
+	parent, name := filepath.Dir(repo), filepath.Base(repo)
+
+	fnode := New(parent)
+	if err := fnode.Get(name + "@2/docs/b.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if fnode.Revision != "2" || !strings.Contains(string(fnode.Content), "docs/b.txt") {
+		t.Errorf("revision %q content %q", fnode.Revision, fnode.Content)
+	}
+
+	fnode = New(parent)
+	if err := fnode.Get(name + "@"); err != nil {
+		t.Fatal(err)
+	}
+	if fnode.Type != "log" {
+		t.Errorf("type = %q, want log", fnode.Type)
 	}
 }

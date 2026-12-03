@@ -114,6 +114,25 @@
 // File content is size-checked before loading to prevent out-of-memory
 // conditions for large binary assets (limit: 100 MB).
 //
+// # Git repositories
+//
+// Bare Git repositories on the local disk are browsed in the same way, with
+// the git command. The revision after "@" is a branch, a tag, a full ref
+// name, a commit ID or HEAD (the default). Branch names may contain "/": the
+// revision extends over the following path segments as far as the longest
+// existing branch or tag, so these are the same:
+//
+//	fn.Get("repo.git/@feature/x/docs/a.md")
+//	fn.Get("repo.git/docs/a.md@feature/x")
+//	fn.Get("repo.git@feature/x/docs/a.md")
+//
+// "repo.git/@refs" lists the branches and tags (Type "refs"). Directory
+// listings carry the last commit of each entry; it is computed from the
+// history, within a time limit, and cached per commit and directory.
+//
+// For both Subversion and Git, the revision may also be given on the
+// repository's own path segment: "repo@42/trunk/file.md".
+//
 // # Filesystem backends
 //
 // Two backends are supported:

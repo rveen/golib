@@ -15,143 +15,31 @@ import (
 	"github.com/rveen/ogdl/v2"
 )
 
+// svnGet resolves path inside the Subversion repository at fn.Root.
 func (fn *FNode) svnGet(path string) error {
-
-	fn.Root, _ = filepath.Abs(filepath.Clean(fn.Root))
-
-	log.Printf("svnGet: fn.Root [%s] fn.Path [%s] path [%s]\n", fn.Root, fn.Path, path)
-
-	for {
-		err := fn.svnNavigate(path)
-		if err != nil {
-			return err
-		}
-
-		left := len(fn.parts) - fn.n
-
-		switch fn.Type {
-
-		case "document":
-			if err := fn.svnFile(); err != nil {
-				return err
-			}
-			return fn.document()
-
-		case "data":
-			if err := fn.svnFile(); err != nil {
-				return err
-			}
-			fn.data()
-			return nil
-
-		case "dir":
-			// check _token
-			// check index / readme
-			if err := fn.svnDir(); err != nil {
-				return err
-			}
-			if fn.Type == "document" {
-				if err := fn.document(); err != nil {
-					return err
-				}
-			} else if fn.Type == "data" {
-				fn.data()
-			}
-			if fn.Type != "dir" {
-				fn.Type += "_dir"
-			}
-			log.Printf("svnGet: dir but at the end: %s for path %s\n", fn.Type, fn.Path)
-			return nil
-
-		case "log":
-			fn.svnLog()
-			return nil
-
-		case "file":
-			if left != 0 {
-				return errors.New("not navigable")
-			}
-			return fn.svnFile()
-
-		case "":
-			// svnNavigate stopped at a part that does not exist.
-			return errors.New("404 (no such path: " + fn.remainingPath() + ")")
-
-		default:
-			return errors.New("unknown: " + fn.Type)
-		}
-	}
+	return fn.vcsGet(path, svnVCS{})
 }
 
-func (fn *FNode) svnNavigate(path string) error {
+// svnVCS is a bare Subversion repository, read with svnlook and svn.
+type svnVCS struct{}
 
-	// Handle revisions
-	// @ at the end means list revisions (in fn.Data, fn.Type => "log")
-	// else, part@token at any place in the path defines the revision to get.
-
-	path = strings.TrimPrefix(path, "/")
-
-	revs := false
-	if strings.HasSuffix(path, "@") {
-		revs = true
-		path = path[:len(path)-1]
-	}
-
-	fn.parts = nil
-	if path != "" {
-		fn.parts = strings.Split(path, "/")
-	}
-	fn.n = 0
-	fn.Path = ""
-
-	// Extract revision if any
-	fn.Revision = ""
+// revision: part@rev at any place in the path defines the revision, a
+// number or HEAD. The part keeps what is before the '@'.
+func (svnVCS) revision(fn *FNode) error {
 	for i, part := range fn.parts {
-		n := strings.IndexByte(part, '@')
-		if n != -1 {
-			log.Println("nav: revision found", n, part[:n], part[n+1:], part)
+		if n := strings.IndexByte(part, '@'); n != -1 {
 			fn.parts[i] = part[:n]
 			fn.Revision = part[n+1:]
 			break
 		}
 	}
-
-	// Go step by step, we don't know where the file path ends.
-	for _, part := range fn.parts {
-
-		saveThis := fn.Path
-		fn.Path += "/" + part
-		fn.Path = filepath.Clean(fn.Path)
-
-		typ := fn.svnType()
-		fn.Type = typ
-
-		log.Println("svn part: type ", fn.Path, typ)
-
-		if typ == "" {
-			fn.Path = saveThis
-			return nil
-		}
-
-		fn.n++
-
-		if typ == "file" {
-			// Cannot navigate into a file here
-			if revs {
-				fn.Type = "log"
-			}
-			return nil
-		}
-	}
-
-	fn.Type = fn.svnType()
-	if revs {
-		fn.Type = "log"
-	}
-	log.Printf("svnNav: fn.Root [%s] fn.Path [%s] fn.Type [%s]\n", fn.Root, fn.Path, fn.Type)
-
 	return nil
 }
+
+func (svnVCS) kind(fn *FNode) string { return fn.svnType() }
+func (svnVCS) file(fn *FNode) error  { return fn.svnFile() }
+func (svnVCS) dir(fn *FNode) error   { return fn.svnDir() }
+func (svnVCS) log(fn *FNode) error   { return fn.svnLog() }
 
 // svnRev returns the effective SVN revision string for use in svnlook/svn commands.
 // An empty revision is normalized to "HEAD".
@@ -227,21 +115,16 @@ func (fn *FNode) svnDir() error {
 	g = g.Lookup("lists.list")
 	dd := ogdl.New(nil)
 
-	// Pick this directory's index.* or readme.* (any case, e.g. README.md),
-	// with the same ranking as on the plain file system. It must be chosen
-	// before walking the list: 'svn list' sorts by byte order, so README.md
-	// comes before index.md.
-	index := ""
-	bestRank := -1
+	// Pick this directory's index.* or readme.*. It must be chosen before
+	// walking the list: 'svn list' sorts by byte order, so README.md comes
+	// before index.md.
+	var files []string
 	for _, e := range g.Out {
-		if e.ThisString() != "entry" || e.Node("@kind").String() == "dir" {
-			continue
-		}
-		name := e.Node("name").String()
-		if rank := indexRank(name); rank >= 0 && (index == "" || rank < bestRank) {
-			index, bestRank = name, rank
+		if e.ThisString() == "entry" && e.Node("@kind").String() != "dir" {
+			files = append(files, e.Node("name").String())
 		}
 	}
+	index := chooseIndex(files)
 
 	type entryRev struct {
 		node *ogdl.Node

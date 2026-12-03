@@ -58,17 +58,26 @@ func (fn *FNode) get(path string, raw, noRead bool) error {
 		fn.Path += "/" + part
 		fn.Type = fn.info()
 
+		// repo@rev: a revision on the repository's own path segment.
+		if fn.Type == "" {
+			if i := strings.IndexByte(part, '@'); i > 0 {
+				fn.Path = savePath + "/" + part[:i]
+				if fi, err := fn.stat(fn.Path); err == nil && fi.IsDir() {
+					if t := fn.dirType(); t == "svn" || t == "git" {
+						return fn.vcsDelegate(t, part[i:])
+					}
+				}
+				fn.Path = savePath + "/" + part
+			}
+		}
+
 		switch fn.Type {
 		case "dir":
 			// continue
 
-		case "svn":
-			// Create a new fn to return the SVN part
-			fn2 := New(fn.Path)
-			fn.n++
-			err := fn2.svnGet(fn.remainingPath())
-			*fn = *fn2
-			return err
+		case "svn", "git":
+			// The rest of the path is inside the repository
+			return fn.vcsDelegate(fn.Type, "")
 
 		case "file":
 			// Blobs cannot be further navigated into, only data and document files,

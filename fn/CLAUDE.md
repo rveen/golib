@@ -35,6 +35,7 @@ Package `fn` provides a unified path-navigation abstraction over heterogeneous f
 | `file` | anything else | `fn.Content` (`[]byte`) |
 | `dir` | directory | `fn.Data` (directory listing as ogdl graph) |
 | `svn` | SVN repo dir | delegated to `svnGet` |
+| `git` | bare Git repo dir | delegated to `gitGet` |
 
 ### Path navigation rules (get.go)
 
@@ -49,7 +50,11 @@ The path is split into slash-separated parts and consumed one by one:
 
 ### SVN support (svn.go)
 
-When a directory is identified as an SVN repository (`dirType()` returns `"svn"`), navigation delegates to `svnGet`. It shells out to `svnlook` and `svn` CLI tools. Revision is specified with `@rev` anywhere in the path; `@` at the end requests a log listing.
+When a directory is identified as an SVN repository (`dirType()` returns `"svn"`), navigation delegates to `svnGet`. It shells out to the stock `svnlook` and `svn` CLI tools. Revision is specified with `@rev` anywhere in the path; `@` at the end requests a log listing.
+
+### Git support (git.go)
+
+Bare Git repositories (`dirType()` returns `"git"`) are delegated to `gitGet`, which uses the `git` CLI with `--git-dir`. Navigation is shared with SVN in `vcs.go` (the `vcs` interface: revision, kind, file, dir, log). Git revisions (branch, tag, full ref, commit ID, HEAD) follow the first `@`, and extend over following path segments to the longest existing branch or tag (branch names contain `/`). The revision is resolved once to a commit ID with `rev-parse --end-of-options`. `repo.git/@refs` lists branches and tags. Last commit per directory entry: one `git log` pass, bounded by `gitListTimeout`, cached per commit ID and directory. Repositories are always local to this code, never remote.
 
 ### Key dependencies
 

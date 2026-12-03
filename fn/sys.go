@@ -275,8 +275,8 @@ func (fn *FNode) dirType() string {
 	if names["format"] && names["hooks"] {
 		return "svn"
 	}
-	// Git bare repo has both 'HEAD' and 'hooks'.
-	if names["HEAD"] && names["hooks"] {
+	// Git bare repo has 'HEAD', 'objects' and 'refs' ('hooks' is optional).
+	if names["HEAD"] && names["objects"] && names["refs"] {
 		return "git"
 	}
 	return "dir"
