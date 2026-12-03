@@ -30,7 +30,9 @@ func (fn *FNode) get(path string, raw, noRead bool) error {
 		}
 
 		if part == "~" {
-			fn.dir()
+			if err := fn.dir(); err != nil {
+				return err
+			}
 			found := false
 			for _, entry := range fn.Data.Out {
 				if entry.ThisString() == "_tilde" {
@@ -71,13 +73,17 @@ func (fn *FNode) get(path string, raw, noRead bool) error {
 		case "file":
 			// Blobs cannot be further navigated into, only data and document files,
 			// which are detected by fn.info()
-			break
+			if fn.n+1 < len(fn.parts) {
+				return errors.New("404 (extra path after file)")
+			}
 
 		case "document":
 			if noRead {
 				return nil
 			}
-			fn.file()
+			if err := fn.file(); err != nil {
+				return err
+			}
 
 			if !raw {
 				// Process remaining parts in document()
@@ -92,10 +98,13 @@ func (fn *FNode) get(path string, raw, noRead bool) error {
 			if noRead {
 				return nil
 			}
-			fn.file()
+			if err := fn.file(); err != nil {
+				return err
+			}
 
 			if !raw {
 				// Process remaining parts in data()
+				fn.n++
 				fn.data()
 			}
 			return nil
@@ -110,7 +119,9 @@ func (fn *FNode) get(path string, raw, noRead bool) error {
 			// further segment still gets its index, from the "dir" case after
 			// this loop — that is where the fallback belongs.
 			fn.Path = savePath
-			fn.dir()
+			if err := fn.dir(); err != nil {
+				return err
+			}
 
 			genericPart := fn.generic()
 
@@ -140,6 +151,9 @@ func (fn *FNode) get(path string, raw, noRead bool) error {
 					fn.Type = ""
 					return errors.New("404 (no such path: " + part + ")")
 				}
+				// The unmatched segment and those after it address a part
+				// of the index document (or data), as for any document.
+				return fn.processFile(raw, noRead)
 			} else {
 				fn.Path += "/" + genericPart
 			}
@@ -168,7 +182,7 @@ func (fn *FNode) get(path string, raw, noRead bool) error {
 			// fn.Content stays empty, which is what a caller rendering a
 			// directory listing needs. Calling file() here would only be an
 			// os.ReadFile on a directory, discarded.
-			fn.processFile(raw, noRead)
+			return fn.processFile(raw, noRead)
 		}
 		return err
 	}
@@ -207,6 +221,10 @@ func (fn *FNode) processFile(raw, noRead bool) error {
 // item/_id/_tilde, which returned 200 and a rendered page. A path that names
 // nothing must not look like it worked.
 func (fn *FNode) generic() string {
+
+	if fn.Data == nil {
+		return ""
+	}
 
 	for _, entry := range fn.Data.Out {
 		token := entry.ThisString()

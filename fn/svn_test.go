@@ -23,21 +23,29 @@ func TestSvnInfo(t *testing.T) {
 
 	fnode := New("/files/go/src/github.com/rveen/golib/fn/test/svn")
 
+	fnode.Path = "adir/dir.go"
+
 	g, err := fnode.svnInfo()
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	t.Log(g.Text())
+	for k, v := range map[string]string{"kind": "file", "size": "2840", "revision": "4", "author": "root", "message": "a"} {
+		if got := g.Node(k).String(); got != v {
+			t.Errorf("%s = %q, want %q", k, got, v)
+		}
+	}
 }
 
 func TestSvnType(t *testing.T) {
 
 	fnode := New("/files/go/src/github.com/rveen/golib/fn/test/svn")
 
-	fnode.Path = "adir/dir.go"
-
-	t.Log(fnode.svnType())
+	for path, want := range map[string]string{"": "dir", "adir": "dir", "adir/dir.go": "file", "nope": ""} {
+		fnode.Path = path
+		if got := fnode.svnType(); got != want {
+			t.Errorf("svnType(%q) = %q, want %q", path, got, want)
+		}
+	}
 }
 
 func TestSvnLog(t *testing.T) {

@@ -249,43 +249,6 @@ func (fn *FNode) dir() error {
 	return nil
 }
 
-// Navigate up to what exists.
-//
-// - Add fn.Parts to fn.Path until not found
-// - fn must represent that last known dir or file found
-// - start at fn.Path+fn.Parts[fn.N]
-func (fn *FNode) navigate() error {
-
-	for i := fn.n; i < len(fn.parts); i++ {
-
-		fn.n++
-
-		part := fn.parts[i]
-
-		if len(part) > 1 && part[0] == '.' {
-			return errors.New(". not allowed in paths")
-		}
-
-		savedPath := fn.Path
-
-		if fn.Path == "" {
-			fn.Path = part
-		} else {
-			fn.Path += "/" + part
-		}
-		typ := fn.info()
-
-		if typ == "" {
-			fn.n--
-			fn.Path = savedPath
-			return nil
-		}
-		fn.Type = typ
-	}
-
-	return nil
-}
-
 // dirType returns 'dir', 'svn', or 'git' for the path contained in fn.Path.
 // fn is not affected.
 func (fn *FNode) dirType() string {

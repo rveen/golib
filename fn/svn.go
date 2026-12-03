@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"html"
 	"log"
+	"net/url"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -31,18 +32,24 @@ func (fn *FNode) svnGet(path string) error {
 		switch fn.Type {
 
 		case "document":
-			fn.svnFile()
+			if err := fn.svnFile(); err != nil {
+				return err
+			}
 			return fn.document()
 
 		case "data":
-			fn.svnFile()
+			if err := fn.svnFile(); err != nil {
+				return err
+			}
 			fn.data()
 			return nil
 
 		case "dir":
 			// check _token
 			// check index / readme
-			fn.svnDir()
+			if err := fn.svnDir(); err != nil {
+				return err
+			}
 			if fn.Type == "document" {
 				if err := fn.document(); err != nil {
 					return err
@@ -66,6 +73,10 @@ func (fn *FNode) svnGet(path string) error {
 			}
 			return fn.svnFile()
 
+		case "":
+			// svnNavigate stopped at a part that does not exist.
+			return errors.New("404 (no such path: " + fn.remainingPath() + ")")
+
 		default:
 			return errors.New("unknown: " + fn.Type)
 		}
@@ -86,6 +97,7 @@ func (fn *FNode) svnNavigate(path string) error {
 		path = path[:len(path)-1]
 	}
 
+	fn.parts = nil
 	if path != "" {
 		fn.parts = strings.Split(path, "/")
 	}
@@ -150,6 +162,18 @@ func (fn *FNode) svnRev() string {
 	return fn.Revision
 }
 
+// svnURL returns the file:// URL of path in the repository, with the
+// effective revision as peg revision: path is looked up as it was in that
+// revision, so paths that were later moved or deleted are still found.
+func (fn *FNode) svnURL(path string) string {
+	p := strings.TrimSuffix(filepath.ToSlash(fn.Root), "/")
+	if path = strings.Trim(path, "/"); path != "" && path != "." {
+		p += "/" + path
+	}
+	u := url.URL{Scheme: "file", Path: p}
+	return u.String() + "@" + fn.svnRev()
+}
+
 // svnFile loads the file in fn.Path into fn.Content
 func (fn *FNode) svnFile() error {
 
@@ -193,9 +217,7 @@ func (fn *FNode) svnDir() error {
 		path = "."
 	}
 
-	rev := fn.svnRev()
-
-	b, err := exec.Command("svn", "list", "--xml", "-r", rev, "file:///"+fn.Root+"/"+path).Output()
+	b, err := exec.Command("svn", "list", "--xml", fn.svnURL(path)).Output()
 
 	if err != nil {
 		return err
@@ -346,19 +368,17 @@ func (fn *FNode) svnLog() error {
 
 	log.Printf("svnLog [%s] [%s] [%s]", fn.Root, fn.Path, fn.Revision)
 
-	path := strings.TrimPrefix(fn.Path, "/")
-
 	rev := fn.svnRev()
 
-	var b []byte
-	var err error
-
-	if rev == "HEAD" {
-		b, err = exec.Command("svn", "log", "-v", "--xml", "file:///"+fn.Root, path).Output()
-	} else {
-		b, err = exec.Command("svn", "log", "-r", rev, "-v", "--xml", "file:///"+fn.Root, path).Output()
+	// The path is taken as it was in rev (peg revision), so the log of a path
+	// that was later moved or deleted is still available.
+	args := []string{"log", "-v", "--xml"}
+	if rev != "HEAD" {
+		args = append(args, "-r", rev)
 	}
+	args = append(args, fn.svnURL(fn.Path))
 
+	b, err := exec.Command("svn", args...).Output()
 	if err != nil {
 		log.Println("svnLog error", err.Error())
 		return err
@@ -366,75 +386,99 @@ func (fn *FNode) svnLog() error {
 
 	g := fromXML(b)
 
-	if g == nil || g.Len() == 0 {
+	if g == nil || g.Node("log") == nil || g.Node("log").Len() == 0 {
 		log.Println("svnLog error, g empty")
 		return errors.New("no svn log")
 	}
 
-	// Trace the path (it may have been moved)
-	// Get all the revision numbers from the previous log, issue an svn info
-	// and get the relative url
+	// Trace the path (it may have been moved): for each revision in the log,
+	// ask where the path was at that revision.
 
 	for _, n := range g.Node("log").Out {
 
-		rev := n.Node("@revision").String()
-
-		b, err = exec.Command("svn", "info", "--xml", "-r", rev, "file:///"+fn.Root+"/"+fn.Path).Output()
-		m := fromXML(b)
-
-		rel := m.Lookup("info.entry.relative_url'").String()
-		if len(rel) > 0 && rel[0] == '^' {
-			rel = rel[1:]
+		r := n.Node("@revision").String()
+		if r == "" {
+			continue
 		}
+
+		b, err := exec.Command("svn", "info", "--xml", "-r", r, fn.svnURL(fn.Path)).Output()
+		if err != nil {
+			log.Printf("svnLog: no info for r%s: %v", r, err)
+			continue
+		}
+		e := fromXML(b).Lookup("info.entry")
+		if e == nil {
+			continue
+		}
+
+		rel := e.Node("relative_url").String()
+		rel = strings.TrimPrefix(rel, "^")
 		n.Set("urlRel", rel)
-		url := m.Lookup("info.entry.url").String()
-		n.Set("url", url)
-		n.Set("urlBase", url[7:len(url)-len(rel)])
+		n.Set("url", e.Node("url").String())
+		n.Set("urlBase", strings.TrimPrefix(e.Lookup("repository.root").String(), "file://"))
 	}
 
 	fn.Data = g
-	return err
+	return nil
 }
 
-// Info returns metadata on the path. When no revision is given, the latest one
-// is taken. If a revision is specified, the path given can be either the current
-// one if it exists (the function looks up the historical one) or the path that
-// existed at the moment the revision was made.
+// svnInfo returns metadata on the path as it was in fn.Revision (HEAD if not
+// set), including paths that were later moved or deleted:
 //
-// The command line tools svn and svnlook from the subversion distribution don't
-// give all the required information that we need.
-// 'svn info' needs an existing path in order to return info on old versions of
-// that path. If a path doesn't exist anymore, specifying a revision will not help
-// and no info is returned.
-// 'svnlook info' on the other hand doesn't return info on paths, only on releases
-// 'svnlook meta' is a modification that gives info on paths as they are at the time
-// of the release. See https://github.com/rveen/subversion
+//	kind      file or dir
+//	size      size in bytes (files only)
+//	revision  the last revision that changed the path (at or before fn.Revision)
+//	author    author of that revision
+//	date      date of that revision, local time, "2006-01-02 15:04:05 -0700"
+//	message   log message of that revision
+//
+// It uses only the stock svn and svnlook tools: 'svn info' with a peg revision
+// for the path, and 'svnlook log' for the message of its last change.
 func (fn *FNode) svnInfo() (*ogdl.Node, error) {
 
-	path := fn.Path
-	if path == "" {
-		path = "."
-	}
-
-	rev := fn.svnRev()
-
-	var b []byte
-	var err error
-
-	if rev == "HEAD" {
-		b, err = exec.Command("svnlook", "meta", fn.Root, path).Output()
-	} else {
-		b, err = exec.Command("svnlook", "meta", "-r", rev, fn.Root, path).Output()
-	}
-
+	b, err := exec.Command("svn", "info", "--xml", fn.svnURL(fn.Path)).Output()
 	if err != nil {
 		return nil, err
 	}
 
-	return ogdl.FromBytes(b), nil
+	e := fromXML(b).Lookup("info.entry")
+	if e == nil {
+		return nil, errors.New("svnInfo: unexpected svn info output")
+	}
+
+	g := ogdl.New(nil)
+	kind := e.Node("@kind").String()
+	g.Add("kind").Add(kind)
+	if kind == "file" {
+		g.Add("size").Add(e.Node("@size").String())
+	}
+
+	c := e.Node("commit")
+	if c == nil {
+		return g, nil
+	}
+	rev := c.Node("@revision").String()
+	g.Add("revision").Add(rev)
+	g.Add("author").Add(c.Node("author").String())
+	date := c.Node("date").String()
+	if t, err := time.Parse(time.RFC3339Nano, date); err == nil {
+		date = t.Local().Format("2006-01-02 15:04:05 -0700")
+	}
+	g.Add("date").Add(date)
+
+	msg, err := exec.Command("svnlook", "log", "-r", rev, fn.Root).Output()
+	if err != nil {
+		return nil, err
+	}
+	g.Add("message").Add(strings.TrimRight(string(msg), "\n"))
+
+	return g, nil
 }
 
 // Return 'dir', 'file', 'document', 'data' or ""
+//
+// 'svnlook filesize' succeeds on files, fails with E160017 ("not a file") on
+// directories and with E160013 on paths that don't exist.
 func (fn *FNode) svnType() string {
 
 	path := fn.Path
@@ -442,23 +486,19 @@ func (fn *FNode) svnType() string {
 		path = "."
 	}
 
-	rev := fn.svnRev()
-
-	var b []byte
-	var err error
-
-	if rev == "HEAD" {
-		b, err = exec.Command("svnlook", "meta", fn.Root, path).Output()
-	} else {
-		b, err = exec.Command("svnlook", "meta", "-r", rev, fn.Root, path).Output()
+	args := []string{"filesize"}
+	if rev := fn.svnRev(); rev != "HEAD" {
+		args = append(args, "-r", rev)
 	}
+	args = append(args, fn.Root, path)
 
+	out, err := exec.Command("svnlook", args...).CombinedOutput()
 	if err != nil {
-		log.Println("svnType: svnlook failed:", err)
+		if strings.Contains(string(out), "E160017") {
+			return "dir"
+		}
+		log.Println("svnType:", strings.TrimSpace(string(out)))
 		return ""
-	}
-	if strings.HasPrefix(string(b), "kind dir") {
-		return "dir"
 	}
 	return fn.fileType()
 }
