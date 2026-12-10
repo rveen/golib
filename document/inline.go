@@ -61,10 +61,12 @@ func inLine(s string) string {
 	})
 	s = link.ReplaceAllStringFunc(s, func(m string) string {
 		g := link.FindStringSubmatch(m)
-		return x.hold("<a href=\""+g[2]+"\">") + g[1] + x.hold("</a>")
+		return x.hold(anchorTag(g[2])) + g[1] + x.hold("</a>")
 	})
 	s = link2.ReplaceAllStringFunc(s, func(m string) string {
-		return x.hold(link2.ReplaceAllString(m, "<a href=\"$1\">$1</a>"))
+		g := link2.FindStringSubmatch(m)
+		url, _ := linkDest(g[1])
+		return x.hold(anchorTag(g[1]) + url + "</a>")
 	})
 	s = x.rawHTML(s)
 
@@ -77,6 +79,35 @@ func inLine(s string) string {
 	s = strings.ReplaceAll(s, ">-tests</a>", "><img class='icon' src='/static/icons/bl/arrow-left.svg'><img class='icon' src='/static/icons/bl/tests.svg'></a>")
 
 	return s
+}
+
+// linkDest splits what is between the parentheses of a link into the URL
+// and an optional title in double or single quotes: (url "title"). The URL
+// may be written in angle brackets, and may hold balanced parentheses (and,
+// unlike CommonMark, spaces).
+func linkDest(s string) (url, title string) {
+	s = strings.TrimSpace(s)
+	if n := len(s); n >= 2 && (s[n-1] == '"' || s[n-1] == '\'') {
+		q := s[n-1]
+		if i := strings.LastIndexByte(s[:n-1], q); i > 0 && (s[i-1] == ' ' || s[i-1] == '\t') {
+			title = s[i+1 : n-1]
+			s = strings.TrimSpace(s[:i])
+		}
+	}
+	if len(s) >= 2 && s[0] == '<' && s[len(s)-1] == '>' {
+		s = s[1 : len(s)-1]
+	}
+	return s, title
+}
+
+// anchorTag returns the opening <a> tag for the destination of a link.
+func anchorTag(dest string) string {
+	url, title := linkDest(dest)
+	tag := "<a href=\"" + strings.ReplaceAll(url, "\"", "%22") + "\""
+	if title != "" {
+		tag += " title=\"" + strings.ReplaceAll(title, "\"", "&quot;") + "\""
+	}
+	return tag + ">"
 }
 
 // codeSpans replaces `code` (any number of backticks, closed by the same
