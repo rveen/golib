@@ -158,70 +158,6 @@ func (doc *Document) listToHtml(sb *strings.Builder, level int) {
 	sb.WriteString("</ul>\n")
 }
 
-func listToHtml(n *ogdl.Node, sb *strings.Builder, ordered bool) {
-
-	if ordered {
-		sb.WriteString("<ol>\n")
-	} else {
-		sb.WriteString("<ul>\n")
-	}
-
-	level := 1
-
-	for _, li := range n.Out {
-		if li.Len() < 2 {
-			continue
-		}
-		lv, _ := strconv.Atoi(li.GetAt(0).ThisString())
-		text := li.GetAt(1).ThisString()
-
-		text = inLine(text)
-
-		// Task lists
-
-		tasklist := false
-		if len(text) >= 3 && text[0] == '[' && text[2] == ']' {
-			switch text[1] {
-			case 'x':
-				text = "<span class='ballot-no'>☒</span>" + text[3:]
-				tasklist = true
-			case ' ':
-				text = "<span class='ballot-empty'>☐</span>" + text[3:]
-				tasklist = true
-			case '/':
-				text = "<span class='ballot-yes'>☑</span>" + text[3:]
-				tasklist = true
-			}
-		}
-
-		if lv > level {
-			sb.WriteString("<ul>\n")
-		} else if lv < level {
-			sb.WriteString("</ul>\n")
-		}
-
-		if tasklist {
-			sb.WriteString("<li class='tasklist'>" + text + "</li>\n")
-		} else {
-			sb.WriteString("<li>" + text + "</li>\n")
-		}
-
-		level = lv
-	}
-
-	for {
-		if ordered {
-			sb.WriteString("</ol>\n")
-		} else {
-			sb.WriteString("</ul>\n")
-		}
-		level--
-		if level < 1 {
-			break
-		}
-	}
-}
-
 func (doc *Document) tableToHtml(sb *strings.Builder) {
 
 	hcol := false
@@ -391,33 +327,6 @@ func (doc *Document) textToHtml(sb *strings.Builder) {
 	sb.WriteString("</p>\n")
 }
 
-func textToHtml(n *ogdl.Node, sb *strings.Builder) {
-
-	sb.WriteString("<p>")
-	for _, g := range n.Out {
-		sb.WriteString(inLine(g.ThisString()))
-	}
-	sb.WriteString("</p>\n")
-}
-
-func textToHtmlQuote(n *ogdl.Node, sb *strings.Builder) {
-
-	sb.WriteString("<p class='quote'>")
-	for _, g := range n.Out {
-		sb.WriteString(inLine(g.ThisString()))
-	}
-	sb.WriteString("</p>\n")
-}
-
-func textToHtmlDefinition(n *ogdl.Node, sb *strings.Builder) {
-
-	sb.WriteString("<p class='definition'>")
-	for _, g := range n.Out {
-		sb.WriteString(inLine(g.ThisString()))
-	}
-	sb.WriteString("</p>\n")
-}
-
 func codeToHtml(n *ogdl.Node, sb *strings.Builder) {
 
 	// First node is class
@@ -455,4 +364,127 @@ func (doc *Document) codeToHtml(sb *strings.Builder) {
 	}
 
 	sb.WriteString("</pre>\n")
+}
+
+// blockToHtml renders the blocks that are not headers. It returns false for
+// nodes it does not know.
+func (doc *Document) blockToHtml(n *ogdl.Node, sb *strings.Builder) bool {
+	switch n.ThisString() {
+	case "!pre":
+		codeToHtml(n, sb)
+	case "!p":
+		sb.WriteString("<p>" + paraInline(nodeText(n)) + "</p>\n")
+	case "!qd":
+		sb.WriteString("<p class='definition'>" + paraInline(nodeText(n)) + "</p>\n")
+	case "!q":
+		sb.WriteString("<blockquote>\n")
+		doc.blocksToHtml(n.Out, sb, false)
+		sb.WriteString("</blockquote>\n")
+	case "!ul", "!ol":
+		doc.listNodeToHtml(n, sb)
+	case "!tb":
+		tableToHtml(n, sb)
+	case "!hr":
+		sb.WriteString("<hr>\n")
+	case "!var":
+		sb.WriteString(variable(n.String(), doc.Context))
+	default:
+		return false
+	}
+	return true
+}
+
+// blocksToHtml renders the content of a container (block quote, list item).
+// In a tight list item, paragraphs are rendered without <p>.
+func (doc *Document) blocksToHtml(nodes []*ogdl.Node, sb *strings.Builder, tight bool) {
+	for i, n := range nodes {
+		s := n.ThisString()
+		switch {
+		case tight && s == "!p":
+			sb.WriteString(paraInline(nodeText(n)))
+			if i < len(nodes)-1 {
+				sb.WriteByte('\n')
+			}
+		case s == "!h":
+			headerToHtml(n, sb, nil, "", false)
+		default:
+			if !doc.blockToHtml(n, sb) {
+				sb.WriteString(s)
+			}
+		}
+	}
+}
+
+// nodeText returns the text of a paragraph node.
+func nodeText(n *ogdl.Node) string {
+	var sb strings.Builder
+	for _, g := range n.Out {
+		sb.WriteString(g.ThisString())
+	}
+	return sb.String()
+}
+
+func (doc *Document) listNodeToHtml(n *ogdl.Node, sb *strings.Builder) {
+
+	tag := "ul"
+	if n.ThisString() == "!ol" {
+		tag = "ol"
+	}
+	start := ""
+	loose := false
+	for _, c := range n.Out {
+		switch c.ThisString() {
+		case "!start":
+			start = c.GetAt(0).ThisString()
+		case "!loose":
+			loose = true
+		}
+	}
+
+	if start != "" {
+		sb.WriteString("<" + tag + " start=\"" + start + "\">\n")
+	} else {
+		sb.WriteString("<" + tag + ">\n")
+	}
+
+	for _, li := range n.Out {
+		if li.ThisString() != "!li" {
+			continue
+		}
+		content := li.Out
+
+		// Task lists: [ ], [x], [/] at the start of the first paragraph
+		ballot := ""
+		if len(content) > 0 && content[0].ThisString() == "!p" {
+			text := nodeText(content[0])
+			if len(text) >= 3 && text[0] == '[' && text[2] == ']' {
+				switch text[1] {
+				case 'x':
+					ballot = "<span class='ballot-no'>☒</span>"
+				case ' ':
+					ballot = "<span class='ballot-empty'>☐</span>"
+				case '/':
+					ballot = "<span class='ballot-yes'>☑</span>"
+				}
+			}
+			if ballot != "" {
+				p := ogdl.New("!p")
+				p.Add(text[3:])
+				content = append([]*ogdl.Node{p}, content[1:]...)
+			}
+		}
+
+		if ballot != "" {
+			sb.WriteString("<li class='tasklist'>" + ballot)
+		} else {
+			sb.WriteString("<li>")
+		}
+		if loose {
+			sb.WriteByte('\n')
+		}
+		doc.blocksToHtml(content, sb, !loose)
+		sb.WriteString("</li>\n")
+	}
+
+	sb.WriteString("</" + tag + ">\n")
 }

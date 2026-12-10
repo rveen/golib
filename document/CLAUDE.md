@@ -32,7 +32,9 @@ Markdown string
 ### Key types and files
 
 - **`Document`** (`document.go`) — the public API. Contains `g *ogdl.Graph` (the parsed tree) and `parts *ogdl.Graph` (cached header sections). Main methods: `New`, `Html`, `HtmlWithLinks`, `Data`, `Structure`, `Part`, `CompareStructure`.
-- **`markdown.go`** — block-level parser (`block()` dispatches on first char of each line) and inline element regex transforms (`inLine()`). Produces the event stream.
+- **`blocks.go`** — block-level parser, line based, CommonMark rules for headers (ATX and setext), thematic breaks, paragraphs (what may interrupt them), lists and block quotes. Quotes and list items are containers: their lines are parsed as a sub-document (`subBlocks`) and grafted below the container node.
+- **`inline.go`** — `inLine()`: code spans, backslash escapes, images, links and raw HTML go to placeholders first; then CommonMark emphasis (`*`/`_` delimiter runs, flanking, rule of 3) and `~~strike~~`. `paraInline()` adds hard line breaks.
+- **`markdown.go`** — the dialect's extensions: header attributes, definitions, commands, CSV/TOON/pipe tables, fenced code, data blocks.
 - **`html.go`** — walks the OGDL graph and renders each node type to HTML. `headerToHtml`, `listToHtml`, `tableToHtml`, `textToHtml`, `codeToHtml`.
 - **`data.go`** — extracts structured data from the graph: headers become hierarchical keys, tables become key-value structures.
 - **`normalize.go`** — Unicode normalization and kebab-case conversion for anchor IDs.
@@ -44,23 +46,30 @@ Markdown string
 |----------|-----------------|
 | `!h`     | Header (sub-nodes: level, text, key, type) |
 | `!p`     | Paragraph |
-| `!q`     | Block quote |
+| `!hr`    | Thematic break |
+| `!q`     | Block quote (children: blocks) |
 | `!pre`   | Fenced code block |
 | `!ul`    | Unordered list |
 | `!ol`    | Ordered list |
-| `!li`    | List item |
+| `!li`    | List item (children: blocks); a list may also hold `!start N` (ordered) and `!loose` |
 | `!tb`    | Table |
 | `!var`   | Variable substitution |
 | `!g`     | Embedded OGDL data block |
 
 ### Extended markdown syntax
 
-- Headers: `# Title`, `## Sub {#anchor}`, `### Section {!type}`
-- Lists: `-` for UL, `+` for OL; nested by indentation
+Standard (CommonMark) for headers, `---`/`***`/`___` rules, paragraphs, emphasis, lists (`-` `*` `+` bullets, `1.` `1)` numbered, nesting by the item's content column) and block quotes. Extensions:
+
+- Header attributes: `## Sub {#anchor}`, `### Section {!type}` (ATX and setext); titles `#! Title`, `##! Subtitle`
+- Ids/keys are underscore-normalized (`a_b_c`), not GitHub's hyphens: Data() and Part() paths use them
+- Task list items: `[ ]` ☐, `[x]` ☒ (no), `[/]` ☑ (yes)
+- Definitions: a paragraph starting with `:` in the first column
 - Tables: `|` rows, `|---|` separator, `||` for column-header variant
-- Commands on their own line: `.csv [hrow|hcol|hboth]`, `.var EXPR`, `.bp`
+- Commands on their own line, starting a block: `.csv [hrow|hcol|hboth]`, `.var EXPR`, `.bp`
 - Inline OGDL data blocks delimited by `{` / `}`
+- `:`, `.` and `{` start a block only in the first column after a blank line or another block; inside a paragraph they are text
 
 ### Notes
 
+- Data() and Structure() look at top-level blocks only (not headers or tables inside quotes or lists).
 - There are two rendering styles in `html.go`: an older event-stream iteration approach and a newer OGDL graph traversal. The graph traversal approach is preferred for new work.

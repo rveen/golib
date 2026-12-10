@@ -75,30 +75,16 @@ func (doc *Document) html(flat bool) string {
 		s := n.ThisString()
 
 		switch s {
-		case "!pre":
-			codeToHtml(n, &sb)
-		case "!p":
-			textToHtml(n, &sb)
-		case "!q":
-			textToHtmlQuote(n, &sb)
-		case "!qd":
-			textToHtmlDefinition(n, &sb)
 		case "!h":
 			if isNumbered(n.GetAt(1).ThisString()) {
 				numbered = true
 				n.Out[1].Data = n.GetAt(1).ThisString()[3:]
 			}
 			headerToHtml(n, &sb, hh, "", numbered)
-		case "!ul":
-			listToHtml(n, &sb, false)
-		case "!ol":
-			listToHtml(n, &sb, true)
-		case "!tb":
-			tableToHtml(n, &sb)
-		case "!var":
-			sb.WriteString(variable(n.String(), doc.Context))
 		default:
-			sb.WriteString(s)
+			if !doc.blockToHtml(n, &sb) {
+				sb.WriteString(s)
+			}
 		}
 	}
 
@@ -148,26 +134,14 @@ func (doc *Document) HtmlWithLinks(urlbase string) string {
 		s := n.ThisString()
 
 		switch s {
-		case "!pre":
-			codeToHtml(n, &sb)
-		case "!p":
-			textToHtml(n, &sb)
-		case "!q":
-			textToHtmlQuote(n, &sb)
 		case "!h":
 			if isNumbered(n.GetAt(1).ThisString()) {
 				numbered = true
 				n.Out[1].Data = n.GetAt(1).ThisString()[3:]
 			}
 			headerToHtml(n, &sb, hh, urlbase, numbered)
-		case "!ul":
-			listToHtml(n, &sb, false)
-		case "!ol":
-			listToHtml(n, &sb, true)
-		case "!tb":
-			tableToHtml(n, &sb)
-		case "!var":
-			sb.WriteString(variable(n.String(), doc.Context))
+		default:
+			doc.blockToHtml(n, &sb)
 		}
 	}
 
@@ -191,23 +165,13 @@ func (doc *Document) HtmlNoHeader() string {
 		s := n.ThisString()
 
 		switch s {
-		case "!pre":
-			codeToHtml(n, &sb)
-		case "!p":
-			textToHtml(n, &sb)
-		case "!q":
-			textToHtmlQuote(n, &sb)
 		case "!h":
 			if header {
 				headerToHtml(n, &sb, nil, "", false)
 			}
 			header = true
-		case "!ul":
-			listToHtml(n, &sb, false)
-		case "!ol":
-			listToHtml(n, &sb, true)
-		case "!tb":
-			tableToHtml(n, &sb)
+		default:
+			doc.blockToHtml(n, &sb)
 		}
 	}
 
@@ -277,6 +241,11 @@ func (doc *Document) Data() *ogdl.Node {
 
 		doc.ix++
 
+		// Only top-level blocks: not headers or tables inside quotes or lists
+		if n != 0 {
+			continue
+		}
+
 		switch s {
 		case "!h":
 			doc.headerToData(eh)
@@ -304,6 +273,11 @@ func (doc *Document) Structure() *ogdl.Node {
 		}
 
 		doc.ix++
+
+		// Only top-level blocks: not headers or tables inside quotes or lists
+		if n != 0 {
+			continue
+		}
 
 		switch s {
 		case "!h":
