@@ -11,8 +11,8 @@ import (
 var (
 	anchor     = regexp.MustCompile(`{#\w+}`)
 	typ        = regexp.MustCompile(`{!\w+}`)
-	link       = regexp.MustCompile(`\[([^\]]+)\]\(([^\)]+)\)`)
-	link2      = regexp.MustCompile(`\[\]\(([^\)]+)\)`)
+	link       = regexp.MustCompile(`\[([^\]]+)\]\(((?:[^()]|\([^()]*\))+)\)`)
+	link2      = regexp.MustCompile(`\[\]\(((?:[^()]|\([^()]*\))+)\)`)
 	img        = regexp.MustCompile(`!\[([^\]]+)\]\( *([^ ]+) *([^\)]*)\)`)
 	img2       = regexp.MustCompile(`!\[\]\( *([^ ]+) *(.*)\)`)
 	toonHeader = regexp.MustCompile(`^([\w_-]+)\[(\d*)\]\{([^}]+)\}:\s*$`)
@@ -185,6 +185,23 @@ func table(p *parser.Parser) {
 
 	var header []string
 
+	emitHeader := func() {
+		p.Emit("!tr")
+		p.Inc()
+		for _, f := range header {
+			if tableV || tableH {
+				k, s := getKey(f)
+				p.Emit(s)
+				p.Inc()
+				p.Emit(k)
+				p.Dec()
+			} else {
+				p.Emit(f)
+			}
+		}
+		p.Dec()
+	}
+
 	row := 0
 
 	for {
@@ -204,7 +221,7 @@ func table(p *parser.Parser) {
 		if s[0] == ' ' {
 			s = s[1:]
 		}
-		if strings.HasPrefix(s, "---") || strings.HasPrefix(s, ":---") {
+		if strings.HasPrefix(s, "---") || strings.HasPrefix(s, ":---") || (row == 1 && isSeparatorRow(s)) {
 			tableH = true
 			continue
 		}
@@ -225,21 +242,7 @@ func table(p *parser.Parser) {
 		case 0:
 			header = ff
 		case 1:
-			p.Emit("!tr")
-			p.Inc()
-			for _, f := range header {
-				if tableV || tableH {
-					k, s := getKey(f)
-					p.Emit(s)
-					p.Inc()
-					p.Emit(k)
-					p.Dec()
-				} else {
-					p.Emit(f)
-				}
-			}
-			p.Dec()
-
+			emitHeader()
 			fallthrough
 		default:
 			p.Emit("!tr")
@@ -275,6 +278,10 @@ func table(p *parser.Parser) {
 
 		row++
 	}
+	// A table with a header and no body rows
+	if row == 1 {
+		emitHeader()
+	}
 	if tableV {
 		p.Emit("!hcol")
 	}
@@ -282,6 +289,25 @@ func table(p *parser.Parser) {
 		p.Emit("!hrow")
 	}
 	p.Dec()
+}
+
+// isSeparatorRow reports whether s (a table line without its leading '|') is
+// a GFM delimiter row: cells of '-' with optional ':' at either end, such as
+// "|:--|--:|" or "| :-: | --- |".
+func isSeparatorRow(s string) bool {
+	s = strings.TrimSpace(s)
+	s = strings.TrimSuffix(s, "|")
+	n := 0
+	for _, c := range strings.Split(s, "|") {
+		c = strings.TrimSpace(c)
+		c = strings.TrimPrefix(c, ":")
+		c = strings.TrimSuffix(c, ":")
+		if c == "" || strings.Trim(c, "-") != "" {
+			return false
+		}
+		n++
+	}
+	return n > 0
 }
 
 // ttable detects and parses a TOON table (https://toonformat.dev).

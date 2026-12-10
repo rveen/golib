@@ -388,6 +388,8 @@ func (doc *Document) blockToHtml(n *ogdl.Node, sb *strings.Builder) bool {
 		sb.WriteString("<hr>\n")
 	case "!var":
 		sb.WriteString(variable(n.String(), doc.Context))
+	case "!g":
+		// An OGDL data block is data, not content: nothing to show
 	default:
 		return false
 	}

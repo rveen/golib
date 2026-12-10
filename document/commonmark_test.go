@@ -91,6 +91,30 @@ func TestCommonMark(t *testing.T) {
 	}
 }
 
+// Bugs T1, T2, L3 and X3 of gserver's webapp/markdown.md.
+func TestBugs(t *testing.T) {
+	for _, c := range []struct{ name, in, want string }{
+		{"T1 alignment row", "| a | b |\n|:--|--:|\n| 1 | 2 |", "<table class='hrow'>\n<thead>\n<tr>\n<th>a</th><th>b</th></tr>\n</thead>\n<tr>\n<td>1</td><td>2</td></tr>\n</table>"},
+		{"T1 centered", "| a |\n| :-: |\n| 1 |", "<table class='hrow'>\n<thead>\n<tr>\n<th>a</th></tr>\n</thead>\n<tr>\n<td>1</td></tr>\n</table>"},
+		{"T1 dash data row", "| a | b |\n| 1 | 2 |\n| - | - |", "<table>\n<tr>\n<td>a</td><td>b</td></tr>\n<tr>\n<td>1</td><td>2</td></tr>\n<tr>\n<td>-</td><td>-</td></tr>\n</table>"},
+		{"T2 header only", "| a | b |\n|---|---|", "<table class='hrow'>\n<thead>\n<tr>\n<th>a</th><th>b</th></tr>\n</thead>\n</table>"},
+		{"T2 single row", "| a | b |", "<table>\n<tr>\n<td>a</td><td>b</td></tr>\n</table>"},
+		{"L3 title", `[t](/u "the title")`, `<p><a href="/u" title="the title">t</a></p>`},
+		{"L3 single quotes", `[t](/u 'it "is"')`, `<p><a href="/u" title="it &quot;is&quot;">t</a></p>`},
+		{"L3 parentheses", "[p](/a_(b)) after", `<p><a href="/a_(b)">p</a> after</p>`},
+		{"L3 angle brackets", "[p](</a b>)", `<p><a href="/a b">p</a></p>`},
+		{"L3 spaces kept", "[f](my file.pdf)", `<p><a href="my file.pdf">f</a></p>`},
+		{"L3 two links", "[a](/x) and [b](/y)", `<p><a href="/x">a</a> and <a href="/y">b</a></p>`},
+		{"L3 url text", "[](/a_(b))", `<p><a href="/a_(b)">/a_(b)</a></p>`},
+		{"X3 data block", "a\n\n{\nkey value\n}\n\nb", "<p>a</p>\n<p>b</p>"},
+	} {
+		d, _ := New(c.in)
+		if got := strings.TrimSpace(d.Html()); got != c.want {
+			t.Errorf("%s: %q\n got: %q\nwant: %q", c.name, c.in, got, c.want)
+		}
+	}
+}
+
 // Headers and tables inside quotes or lists are not part of the data view.
 func TestDataTopLevelOnly(t *testing.T) {
 	d, _ := New("# Top\n> # Inner\n## Sub\n")
