@@ -1,0 +1,99 @@
+# Review of package fn
+
+December 2026. Read against its callers: mainly gserver, also
+trukeio/trukenet/server (imports fn directly), trukeio/intranet (vendors gserver
+v3 and fn) and golib's nomo and altium plugins (through fn/httphook).
+
+## Verdict
+
+The path-resolution rules are well thought out, and the recent fixes are
+documented and have regression tests. The weak point is the API: one mutable
+struct is the configuration, the walk state and the result at once; the
+result type is a plain string whose shape depends on the backend; and errors
+were recognised by their text. Most defects below, and most of gserver's
+workarounds, come from that.
+
+Since every caller is in the same owner's code, breaking changes are cheap
+(update trukenet, re-vendor intranet). No compatibility layer or v2 module is
+needed, but a full redesign also buys little. Recommendation: fix the
+defects, and change the API only where it keeps causing bugs (see "API
+changes worth making").
+
+## Challenging the API
+
+| Problem | Evidence |
+|---|---|
+| `FNode` mixes configuration (`Root`, `RootFs`), walk state (`parts`, `n`) and result (`Path`, `Type`, `Data`, `Document`, `Content`, `Params`, `Revision`) | Every caller copies the root before `Get` (gserver `request.go:58`, the "Achtung!!" comment; `statichandler.go:52`; `dynhandler.go:60`; both plugins). `Get` does not reset fields, so a reused node keeps the old `Document` and `Params`. A `Get` inside a repository overwrites `Root` with the repository path (the altium plugin works around this). httphook hands interceptors the shared `srv.Root` (`dynhandler.go:80`): one `root.Get()` in a plugin is a data race on every request. |
+| `Type` is a plain string whose shape depends on the backend | On disk, a directory with a readme is `"document"` with `Path` on `readme.md`; in a repository it is `"document_dir"` with `Path` on the directory. The disk listing includes the index file, the repository listing leaves it out. gserver patches this (`request.go:374`, `isDirType`). `"data_dir"` exists but gserver does not handle it. |
+| `Path` means three things | An absolute OS path (`New`), a `/`-rooted relative path (`NewFS`), a repository-relative path (Git/SVN). `Revision` is the name typed, not the resolved commit. |
+| Errors recognised by their text | Callers matched "404" in the message; gserver's static handler answers 500 for every error, not-found included, and sends the error text to the client (`statichandler.go:61,88`). **Fixed in fn**, see below; gserver still has to use it. |
+| No cancellation, no streaming | `Get` takes no context; content is always read fully into memory (up to 100 MB). |
+| Unused code | `Put` is exported and only returns "not implemented". `svnInfo` and `gitInfo` (about 110 lines) are used only by tests. |
+| HTML escaping in the data layer | Commit messages are escaped in listings (`git.go`, `svn.go` `svnMessages`) but raw in logs. File names are never escaped. Escaping belongs to the renderer; at least the contract should be one rule. |
+
+A better design, if ever wanted: an immutable root with
+`Get(ctx, path) (*Node, error)` returning a fresh value, typed constants for
+the node types, one result shape for every backend, `Path` always relative
+to the root.
+
+## Defects
+
+Each was confirmed by running the package, not only by reading it.
+
+| # | Severity | Defect | Status |
+|---|---|---|---|
+| 1 | High if a site lives in a repository | The "no segment starting with `.`" rule only covered segments walked on disk. `repo.git/.conf/config.ogdl` was served while the same path on disk was refused (gserver keeps site configuration in `.conf/`). The `_name_end` and `~` wildcards copied unchecked segments into `Params`. | Fixed: every segment is checked before the walk. |
+| 2 | Medium | Any entry starting with `_` was a wildcard *directory*, files included. With a `_header.htm` partial beside an index, `missing.js` failed with "open /abs/path/_header.htm: not a directory": no 404, and an absolute path leaked to the client by gserver's static handler. | Fixed: only directories are wildcards. |
+| 3 | Medium | `GetRaw` sets `Type` to `"file"` even for directories and on error, so the check `f.Type == "dir"` in `formats/nomo/plugin/plugin.go:63` is never true. | Open (harmless today: nomo only acts on `.nomo` files). |
+| 4 | Medium | Inside repositories, `GetRaw` and `GetMeta` were ignored: `GetMeta` read the whole file, which gserver's static handler then read again. | Fixed. |
+| 5 | Medium (performance, denial of service) | `svnLog` launched one `svn info` per log entry, with no limit; no svn command had a timeout. | Fixed: renames traced from the copy information `svn log -v` already gives, `--limit 1000`, 30 s timeout on every svn and git command. |
+| 6 | Low | A repository directory with `index.ogdl` comes back as `"data_dir"` with its listing replaced by the index data; gserver has no `"data_dir"` case and serves the raw bytes with an empty MIME type. | Open: part of unifying the directory shape. |
+| 7 | Low | `svnMessages` built `"file:///"+root` by hand (no escaping). | Fixed: uses `svnURL`. Did not reproduce with a space; `%` or `#` untested. |
+| 8 | Low | `svnDir` ignored an error reading the index; Git returned it. | Fixed. |
+| 9 | Low | A directory in an embedded `fs.FS` that looked like a repository was handed to `svnlook`/`git` with a path relative to the working directory. | Fixed: repositories are recognised on disk only. |
+| 10 | Low | The library logged every SVN request (three lines per file). | Fixed: debug logging removed; two real degradations still log (missing commit messages, incomplete Git listing). |
+| 11 | Low | `fileType` was case-sensitive while the index choice is not: `README.MD` was chosen as the readme, then served raw. | Fixed. |
+
+### Found in gserver
+
+| Severity | Defect |
+|---|---|
+| High if the static handler serves a tree with repositories | `staticHandler` streams `os.Open(file.Path)` when `Type == "file"` and `RootFs == nil`. Inside a repository `Path` is repository-relative (`/etc/passwd` for a file committed at `etc/passwd`), so it opens that path on the host. Check `strings.HasPrefix(file.Path, file.Root)` or that the node is not from a repository before streaming. |
+| Medium | Static handler: status from `errors.Is(err, fs.ErrNotExist)` (404) instead of always 500, and no error text to the client. |
+| Low | `Process` has no `"data_dir"` case (#6). |
+| Low | Interceptors get the shared `srv.Root`; pass a copy. |
+
+## Structure and performance (internal, not done)
+
+- Each directory segment reads the whole directory (`dirType`) to look for
+  repository marker names; stat the 2–5 marker files instead. Each unmatched
+  segment calls `dir()`, which runs an lstat per entry just to find `_` names;
+  `DirEntry.Name()` and `IsDir()` give this without the lstat.
+- Each primitive (`file`, `stat`, `dir`) repeats an `if RootFs != nil` branch;
+  a small internal backend interface removes the duplication.
+- `get()` is about 200 lines of returns inside a switch inside a loop.
+  Split into step functions only alongside other work: the rules it encodes
+  (index fallback, tilde, wildcards) carry many hard-won fixes.
+
+## Tests
+
+- `TestGetDataSubPath` fails in this checkout only: an empty, untracked
+  `test/data/` directory hides `data.ogdl`, because an existing directory
+  wins over an inferred extension. Delete the directory, and document that
+  precedence.
+- `get_test.go`: all 7 tests are skipped ("fixtures not present", though they
+  are), assert nothing and use an absolute path. Rewrite in the
+  `siteRoot()` style of `index_fallback_test.go`.
+- `review_regress_test.go` covers the fixes above.
+
+## API changes worth making
+
+1. `Get` resets its result fields and leaves `Root` alone, removing the
+   copy-before-Get ritual and the shared-root hazard in httphook.
+2. One result shape for "directory with an index" on disk and in
+   repositories; delete gserver's `readme.md` special case and `isDirType`,
+   and fix #6.
+
+Not worth it now: the root/node split, typed constants, `Open`/streaming,
+`GetContext`, rewriting `get()`. Revisit only on a concrete need (large files
+served from repositories, hung repository commands).

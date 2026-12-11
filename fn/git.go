@@ -82,8 +82,14 @@ func gitCommand(ctx context.Context, root string, args ...string) *exec.Cmd {
 	return cmd
 }
 
+// gitTimeout bounds every git command but the listing walk, which has its
+// own, shorter limit (gitListTimeout).
+var gitTimeout = 30 * time.Second
+
 func gitOutput(root string, args ...string) ([]byte, error) {
-	return gitCommand(context.Background(), root, args...).Output()
+	ctx, cancel := context.WithTimeout(context.Background(), gitTimeout)
+	defer cancel()
+	return gitCommand(ctx, root, args...).Output()
 }
 
 // gitRefNames returns the branches and tags of the repository: each by its
@@ -145,7 +151,7 @@ func (g *gitVCS) revision(fn *FNode) error {
 			}
 			if !found {
 				if rev != "HEAD" && !hexRev.MatchString(rev) {
-					return errors.New("404 (no such revision: " + rev + ")")
+					return notFound("404 (no such revision: " + rev + ")")
 				}
 				name = rev
 			}
@@ -163,9 +169,9 @@ func (g *gitVCS) revision(fn *FNode) error {
 	b, err := gitOutput(fn.Root, "rev-parse", "--verify", "-q", "--end-of-options", name+"^{commit}")
 	if err != nil {
 		if fn.Revision == "" {
-			return errors.New("404 (empty repository)")
+			return notFound("404 (empty repository)")
 		}
-		return errors.New("404 (no such revision: " + fn.Revision + ")")
+		return notFound("404 (no such revision: " + fn.Revision + ")")
 	}
 	g.commit = strings.TrimSpace(string(b))
 	return nil
@@ -514,7 +520,7 @@ func (fn *FNode) gitInfo() (*ogdl.Node, error) {
 
 	kind := g.kind(fn)
 	if kind == "" {
-		return nil, errors.New("404 (no such path: " + path + ")")
+		return nil, notFound("404 (no such path: " + path + ")")
 	}
 
 	r := ogdl.New(nil)

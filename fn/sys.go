@@ -251,17 +251,18 @@ func (fn *FNode) dir() error {
 
 // dirType returns 'dir', 'svn', or 'git' for the path contained in fn.Path.
 // fn is not affected.
+//
+// Repositories are recognised on the OS file system only: svnlook and git
+// read a path on disk, and an fs.FS path is not one. A directory in an
+// embedded tree that looked like a repository was handed to them with a path
+// relative to the process's working directory.
 func (fn *FNode) dirType() string {
 
-	var dir []fs.DirEntry
-	var err error
-
 	if fn.RootFs != nil {
-		dir, err = fs.ReadDir(fn.RootFs, ioPathClean(fn.Path))
-	} else {
-		dir, err = os.ReadDir(fn.Path)
+		return "dir"
 	}
 
+	dir, err := os.ReadDir(fn.Path)
 	if err != nil {
 		return ""
 	}

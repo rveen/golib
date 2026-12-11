@@ -22,6 +22,10 @@ type FNode struct {
 
 	parts []string
 	n     int
+
+	// raw and noRead are the mode of the current Get: GetRaw reads without
+	// parsing, GetMeta does not read. They are carried into a repository.
+	raw, noRead bool
 }
 
 // joinParts joins fn.parts[fn.n:] with sep. Returns "" if there are no remaining parts.
@@ -97,8 +101,11 @@ func (fn *FNode) fileType() string {
 	return fileType(fn.Path)
 }
 
-// fileType returns the type of a file: "data" (.ogdl), "document" (.md), or "file" (anything else).
+// fileType returns the type of a file: "data" (.ogdl), "document" (.md), or
+// "file" (anything else). The extension is matched in any case, as the index
+// is chosen: README.MD was picked as a directory's readme, then served raw.
 func fileType(path string) string {
+	path = strings.ToLower(path)
 	if strings.HasSuffix(path, ".md") {
 		return "document"
 	}

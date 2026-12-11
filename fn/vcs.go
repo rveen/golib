@@ -2,7 +2,6 @@ package fn
 
 import (
 	"errors"
-	"log"
 	"path/filepath"
 	"strings"
 )
@@ -34,6 +33,7 @@ type vcs interface {
 func (fn *FNode) vcsDelegate(typ, first string) error {
 	fn2 := New(fn.Path)
 	fn2.Params = fn.Params
+	fn2.raw, fn2.noRead = fn.raw, fn.noRead
 	fn.n++
 	path := fn.remainingPath()
 	if first != "" {
@@ -58,34 +58,49 @@ func (fn *FNode) vcsGet(path string, v vcs) error {
 
 	fn.Root, _ = filepath.Abs(filepath.Clean(fn.Root))
 
-	log.Printf("vcsGet: fn.Root [%s] path [%s]\n", fn.Root, path)
-
 	if err := fn.vcsNavigate(path, v); err != nil {
 		return err
 	}
 
 	left := len(fn.parts) - fn.n
 
+	// GetRaw (fn.raw) reads but does not parse; GetMeta (fn.noRead) resolves
+	// the path and reads no file, as on the plain file system. Both used to be
+	// ignored here: GetMeta read the whole file, which a caller wanting only
+	// the type then read again.
 	switch fn.Type {
 
 	case "document":
+		if fn.noRead {
+			return nil
+		}
 		if err := v.file(fn); err != nil {
 			return err
+		}
+		if fn.raw {
+			return nil
 		}
 		return fn.document()
 
 	case "data":
+		if fn.noRead {
+			return nil
+		}
 		if err := v.file(fn); err != nil {
 			return err
 		}
-		fn.data()
+		if !fn.raw {
+			fn.data()
+		}
 		return nil
 
 	case "dir":
 		if err := v.dir(fn); err != nil {
 			return err
 		}
-		if fn.Type == "document" {
+		if fn.raw {
+			// leave the index unparsed
+		} else if fn.Type == "document" {
 			if err := fn.document(); err != nil {
 				return err
 			}
@@ -102,13 +117,16 @@ func (fn *FNode) vcsGet(path string, v vcs) error {
 
 	case "file":
 		if left != 0 {
-			return errors.New("404 (extra path after file)")
+			return notFound("404 (extra path after file)")
+		}
+		if fn.noRead {
+			return nil
 		}
 		return v.file(fn)
 
 	case "":
 		// vcsNavigate stopped at a part that does not exist.
-		return errors.New("404 (no such path: " + fn.remainingPath() + ")")
+		return notFound("404 (no such path: " + fn.remainingPath() + ")")
 	}
 
 	return errors.New("unknown: " + fn.Type)
