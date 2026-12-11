@@ -19,8 +19,9 @@ type vcs interface {
 	kind(fn *FNode) string
 	// file loads the file at fn.Path into fn.Content.
 	file(fn *FNode) error
-	// dir puts the listing of the directory at fn.Path into fn.Data, and
-	// loads its index.* or readme.*, if any, into fn.Content (setting fn.Type).
+	// dir puts the listing of the directory at fn.Path into fn.Data. If it
+	// has an index.* or readme.*, it loads it into fn.Content and moves
+	// fn.Path and fn.Type onto it.
 	dir(fn *FNode) error
 	// log puts the history of fn.Path into fn.Data.
 	log(fn *FNode) error
@@ -50,7 +51,9 @@ func (fn *FNode) vcsDelegate(typ, first string) error {
 	} else {
 		err = fn2.svnGet(path)
 	}
+	start := fn.Root // get() has already put back any earlier repository's
 	*fn = *fn2
+	fn.root = start
 	return err
 }
 
@@ -106,9 +109,6 @@ func (fn *FNode) vcsGet(path string, v vcs) error {
 			}
 		} else if fn.Type == "data" {
 			fn.data()
-		}
-		if fn.Type != "dir" {
-			fn.Type += "_dir"
 		}
 		return nil
 

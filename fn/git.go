@@ -286,12 +286,15 @@ func (g *gitVCS) dir(fn *FNode) error {
 	}
 
 	if index != "" {
-		path := fn.Path
-		fn.Path += "/" + index
+		// The node becomes the index, as on the plain file system: Path
+		// names the index file, Type is its type, and the listing stays in
+		// Data. The caller tells a readme (a listing with a text) from an
+		// index (the page itself) by the file name.
+		dir := fn.Path
+		fn.Path = strings.TrimSuffix(dir, "/") + "/" + index
 		fn.Type = fileType(index)
-		err := g.file(fn)
-		fn.Path = path
-		if err != nil {
+		if err := g.file(fn); err != nil {
+			fn.Path, fn.Type = dir, "dir"
 			return err
 		}
 	}

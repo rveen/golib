@@ -213,8 +213,9 @@ func TestGitDir(t *testing.T) {
 	if err := f.Get("repo.git"); err != nil {
 		t.Fatal(err)
 	}
-	if f.Type != "document_dir" || !strings.Contains(string(f.Content), "The repository") {
-		t.Errorf("root: type %q content %q", f.Type, f.Content)
+	// As on disk, the node is the readme itself, with the listing in Data.
+	if f.Type != "document" || f.Path != "/README.md" || !strings.Contains(string(f.Content), "The repository") {
+		t.Errorf("root: type %q path %q content %q", f.Type, f.Path, f.Content)
 	}
 	if f.Data.Node("README.md") != nil {
 		t.Error("README.md should not be in the listing")

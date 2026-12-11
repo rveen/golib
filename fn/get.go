@@ -11,6 +11,14 @@ import (
 // It receives an FNode where only the root of the file system is set.
 func (fn *FNode) get(path string, raw, noRead bool) error {
 
+	// Every Get starts afresh: nothing from an earlier Get on the same node
+	// is kept. Data, Document, Params and the rest used to carry over, and a
+	// Get after one into a repository started inside that repository.
+	if fn.root != "" {
+		fn.Root, fn.root = fn.root, ""
+	}
+	fn.Path, fn.Revision, fn.Type = "", "", ""
+	fn.Data, fn.Document, fn.Content, fn.Params = nil, nil, nil, nil
 	fn.raw, fn.noRead = raw, noRead
 
 	// Split the path into its parts or elements

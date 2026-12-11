@@ -26,6 +26,10 @@ type FNode struct {
 	// raw and noRead are the mode of the current Get: GetRaw reads without
 	// parsing, GetMeta does not read. They are carried into a repository.
 	raw, noRead bool
+
+	// root is Root as it was before a Get went into a Git or SVN repository,
+	// which sets Root to the repository. The next Get starts from it again.
+	root string
 }
 
 // joinParts joins fn.parts[fn.n:] with sep. Returns "" if there are no remaining parts.

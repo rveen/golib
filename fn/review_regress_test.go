@@ -193,3 +193,97 @@ func TestUpperCaseReadmeIsADocument(t *testing.T) {
 		t.Errorf("type = %q, document %v", f.Type, f.Document != nil)
 	}
 }
+
+// GetRaw on a directory without an index reports a directory, not an empty
+// file. formats/nomo/plugin relies on it to pass directories on.
+func TestGetRawKeepsDirectoryType(t *testing.T) {
+	root := writeTree(t, map[string]string{"plain/a.txt": "a", "page/index.md": "# Page\n"})
+
+	f := New(root)
+	if err := f.GetRaw("plain"); err != nil {
+		t.Fatal(err)
+	}
+	if f.Type != "dir" || f.Data == nil {
+		t.Errorf("GetRaw(plain): type %q, listing %v", f.Type, f.Data != nil)
+	}
+
+	f = New(root)
+	if err := f.GetRaw("page"); err != nil {
+		t.Fatal(err)
+	}
+	if f.Type != "file" || string(f.Content) != "# Page\n" || f.Document != nil {
+		t.Errorf("GetRaw(page): type %q content %q parsed %v", f.Type, f.Content, f.Document != nil)
+	}
+}
+
+// A node can be used for several Gets: each starts afresh, from the root it
+// was made with, even after one that went into a repository.
+func TestNodeReuse(t *testing.T) {
+	repo := svnRepo(t, "a.txt")
+	dir := filepath.Dir(repo)
+	if err := os.WriteFile(filepath.Join(dir, "doc.md"), []byte("# Doc\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "item", "_id"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "item", "_id", "index.htm"), []byte("item"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	f := New(dir)
+	if err := f.Get("doc"); err != nil || f.Document == nil {
+		t.Fatalf("doc: %v", err)
+	}
+	if err := f.Get("item/42"); err != nil {
+		t.Fatal(err)
+	}
+	if f.Document != nil || f.Params["id"] != "42" {
+		t.Errorf("after item/42: document left over %v, params %v", f.Document != nil, f.Params)
+	}
+
+	if err := f.GetMeta("repo/a.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if f.Params != nil {
+		t.Errorf("params left over: %v", f.Params)
+	}
+	if err := f.Get("repo/a.txt"); err != nil {
+		t.Fatalf("Get after GetMeta into a repository: %v", err)
+	}
+	if string(f.Content) != "# a.txt\n" {
+		t.Errorf("content %q", f.Content)
+	}
+	if err := f.Get("doc"); err != nil || f.Root != dir {
+		t.Errorf("Get(doc) after a repository: %v, root %q", err, f.Root)
+	}
+}
+
+// A repository directory with an index has the same shape as on disk: the
+// node is the index file, of its own type, with the listing in Data. It used
+// to be typed "<type>_dir" on the directory: index.ogdl gave "data_dir" and
+// index.html "file_dir", which gserver served as raw bytes.
+func TestRepoDirectoryIndexShape(t *testing.T) {
+	repo := svnRepo(t, "a/index.ogdl", "a/x.txt", "b/index.html", "b/y.txt", "c/readme.md", "c/z.txt")
+	for _, c := range []struct{ dir, typ, path string }{
+		{"a", "data", "/a/index.ogdl"},
+		{"b", "file", "/b/index.html"},
+		{"c", "document", "/c/readme.md"},
+	} {
+		f := New(filepath.Dir(repo))
+		if err := f.Get("repo/" + c.dir); err != nil {
+			t.Fatalf("%s: %v", c.dir, err)
+		}
+		if f.Type != c.typ || f.Path != c.path || len(f.Content) == 0 {
+			t.Errorf("%s: type %q path %q, %d bytes; want %q %q", c.dir, f.Type, f.Path, len(f.Content), c.typ, c.path)
+		}
+	}
+
+	f := New(filepath.Dir(repo))
+	if err := f.Get("repo/c"); err != nil {
+		t.Fatal(err)
+	}
+	if f.Data.Node("z.txt") == nil || f.Document == nil {
+		t.Errorf("readme directory: listing %v, document %v", f.Data.Node("z.txt") != nil, f.Document != nil)
+	}
+}

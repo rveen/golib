@@ -39,9 +39,15 @@ func (fn *FNode) Get(path string) error {
 	return fn.get(path, false, false)
 }
 
+// GetRaw reads the bytes at path without parsing them: Type is "file" and
+// Content holds the file, whatever its kind. A directory without an index
+// stays Type "dir", with its listing in Data and no Content: it used to be
+// reported as an empty "file", so a caller could not tell it from one.
 func (fn *FNode) GetRaw(path string) error {
 	err := fn.get(path, true, false)
-	fn.Type = "file"
+	if err == nil && fn.Type != "dir" {
+		fn.Type = "file"
+	}
 	return err
 }
 
