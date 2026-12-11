@@ -12,6 +12,11 @@ import (
 	"sync"
 	"time"
 
+	// The drivers that configurations name: mysql (MySQL, MariaDB), and
+	// mssql and sqlserver (SQL Server).
+	_ "github.com/denisenkom/go-mssqldb"
+	_ "github.com/go-sql-driver/mysql"
+
 	"github.com/rveen/ogdl/v2"
 )
 

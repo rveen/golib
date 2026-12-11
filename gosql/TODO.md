@@ -69,24 +69,13 @@ section).
 
 ## Db (sql.go), the old API
 
-Deprecated (`// Deprecated:` on Db and Open). Remove once no user is left
-(trukeio/trukenet server/context, trukeio/golib/erp, rveen/old/gserver2).
-
-- [ ] **SQL injection everywhere**: Exec pastes values in quotes, `where` and
-  the table name come from the request; Query* take a whole statement. Not
-  fixed: inherent to the API, goes with its removal.
-- [x] **Exec panics** on a request without `obj` (`obj.Out` on nil) and on an
-  empty `obj` (`fields[2:]`).
-- [x] **Close panics** when the database was never opened (`db.Db.Close()` on
-  nil); QueryToMaps, QueryToList, Query1ToMap and Query1 panic the same way
-  (they do not test `db.Db`).
-- [ ] **Shared mutable state**: trukenet puts one `&gosql.Db{}` into the shared
-  server context, so a template's `sql.Open`/`sql.Close` swaps the connection
-  under every request running at the time. To fix in trukenet (move to Conns).
-- [x] Query and Query2 defer `rows.Close()` and test `err` twice; `rows.Err()`
-  is never checked (now logged); unknown operations in Exec do nothing and
-  return nil (now an error). Scan errors still skip the row with a log line,
-  as before.
+- [x] Removed. It pasted values into its statements (SQL injection), panicked
+  before Open and on incomplete data, and one Db in a shared template
+  context was shared by all requests. Its last users moved off it: trukenet's
+  server/ is deleted (trukenet be3c4c7), trukeio/golib's erp opens its
+  database with database/sql (b95a063) and fa.AddContact is deleted
+  (1273b6e). rveen/old/gserver2 still names it: old code that builds
+  against an older golib, if at all.
 
 ## Outside gosql, found in the same review
 
@@ -101,6 +90,9 @@ Deprecated (`// Deprecated:` on Db and Open). Remove once no user is left
   `sql.*`, including Exec on writable tables. Disabled (commented out in
   markdown.go and html.go; a `.var` line is now text). Only KF used it; KF
   needs refactoring anyway. The intranet README is updated.
-- [ ] **trukenet login** (server/loginhandler.go:124, gosql2): the email is
-  pasted into the SQL (injection at login), passwords are stored and compared
-  in plain text, and the next line logs them in clear.
+- [x] **trukenet login** (server/loginhandler.go, gosql2): the email was
+  pasted into the SQL, passwords stored, compared and logged in plain text.
+  Gone with trukenet's server/ (unused, unbuildable).
+- [ ] **trukeio/golib fa/web.go** held the SMTP password of
+  info@truke.studio in the code from 2026-06-24 (private repo). The file is
+  deleted, but the password stays in git history: change it.
