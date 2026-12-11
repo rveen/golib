@@ -130,6 +130,9 @@ sql
 `
 
 func TestConfigure(t *testing.T) {
+	defer func(f func(time.Duration) time.Duration) { closeAfter = f }(closeAfter)
+	closeAfter = func(time.Duration) time.Duration { return 50 * time.Millisecond }
+
 	c := NewConns(parse(t, testConfig).Node("sql"))
 	if c.timeout.String() != "2s" {
 		t.Errorf("timeout = %v, want 2s", c.timeout)
@@ -155,7 +158,17 @@ func TestConfigure(t *testing.T) {
 	if c.conns["two"].db == p2 || c.conns["two"].db != nil {
 		t.Error("pool of changed connection two was kept")
 	}
-	if err := p2.Ping(); err == nil {
+	// The old pool stays open for queries that got it just before, then
+	// closes (closeAfter is shortened here; normally the timeout and 1s).
+	if err := p2.Ping(); err != nil {
+		t.Errorf("old pool of two closed at once: %v", err)
+	}
+	closed := false
+	for i := 0; i < 100 && !closed; i++ {
+		time.Sleep(10 * time.Millisecond)
+		closed = p2.Ping() != nil
+	}
+	if !closed {
 		t.Error("old pool of two was not closed")
 	}
 	if v := c.Query1("two", "select").Node("db").String(); v != "dsn-2" {
@@ -343,5 +356,97 @@ func TestWriteTableList(t *testing.T) {
 	})
 	if !c.conns["one"].write || !strings.Contains(out, "write takes no tables") {
 		t.Errorf("write %v, log %q", c.conns["one"].write, out)
+	}
+}
+
+// Rows, Row and Value on a connection reached as a member, as $sql.one is.
+func TestConn(t *testing.T) {
+	c := NewConns(parse(t, testConfig).Node("sql"))
+	m, ok := c.Member("one")
+	if !ok {
+		t.Fatal("one is not a member")
+	}
+	d := m.(*Conn)
+
+	r := d.Rows("select ?", "x'y")
+	if r.Node("n").Int64() != 1 || r.Node("rows").Out[0].Node("arg").String() != "x'y" ||
+		len(r.Node("columns").Out) != 2 {
+		t.Errorf("Rows = %s", r.Text())
+	}
+	r = d.Rows("select EMPTY")
+	if r == nil || r.Node("n").Int64() != 0 || len(r.Node("columns").Out) != 2 || len(r.Node("rows").Out) != 0 {
+		t.Errorf("Rows without rows = %v", r)
+	}
+	if d.Rows("FAIL") != nil {
+		t.Error("failed Rows is not nil")
+	}
+
+	if g := d.Row("select ?", "a"); g.Node("db").String() != "dsn-one" || g.Node("arg").String() != "a" {
+		t.Errorf("Row = %v", g)
+	}
+	if d.Row("select EMPTY") != nil || d.Row("FAIL") != nil {
+		t.Error("Row without rows or failed is not nil")
+	}
+
+	if v := d.Value("select"); v != "dsn-one" {
+		t.Errorf("Value = %v", v)
+	}
+	if d.Value("select EMPTY") != nil || d.Value("FAIL") != nil {
+		t.Error("Value without rows or failed is not nil")
+	}
+
+	if err := d.Exec("delete from T where a = ?", 1); err != nil {
+		t.Error(err)
+	}
+	if e := lastExec(t); e.q != "delete from T where a = ?" || e.dsn != "dsn-one" {
+		t.Errorf("Exec: %q on %s", e.q, e.dsn)
+	}
+	if !errors.Is(c.Conn("two").Exec("delete from T"), ErrNotWritable) {
+		t.Error("Exec on two: not refused")
+	}
+
+	// An unknown connection is logged by Member; a method name is not a
+	// connection and is left to the method, without a log line.
+	out := captureLog(func() {
+		if _, ok := c.Member("nope"); ok {
+			t.Error("nope is a member")
+		}
+	})
+	if !strings.Contains(out, `unknown connection "nope"`) {
+		t.Errorf("unknown connection not logged: %q", out)
+	}
+	out = captureLog(func() {
+		if _, ok := c.Member("Query2"); ok {
+			t.Error("Query2 is a member")
+		}
+	})
+	if out != "" {
+		t.Errorf("method name logged: %q", out)
+	}
+}
+
+// From a template: $sql.one.Rows(...) with a request value, $q.n and a loop.
+func TestConnTemplate(t *testing.T) {
+	c := NewConns(parse(t, testConfig).Node("sql"))
+	ctx := ogdl.New(nil)
+	ctx.Set("sql", c)
+	ctx.Set("R", parse(t, "q \"O'Brien\"\n"))
+	for tpl, want := range map[string]string{
+		`$(q=sql.one.Rows("select ?", R.q))$q.n:$for(p,q.rows)$p.db/$p.arg$end`: "1:dsn-one/O'Brien",
+		`$(q=sql.one.Rows("select EMPTY"))$if(q.n)rows$else none$end`:           "none",
+		`$(p=sql.two.Row("select ?", R.q))$p.arg`:                               "O'Brien",
+		`$sql.one.Value("select")`:                                              "dsn-one",
+	} {
+		tp, err := ogdl.ParseTemplateV1(tpl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := tp.Process(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.TrimSpace(out) != want {
+			t.Errorf("%s\n  = %q, want %q", tpl, out, want)
+		}
 	}
 }

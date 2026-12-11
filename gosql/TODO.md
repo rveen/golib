@@ -30,9 +30,9 @@ section).
 - [x] **`columns` is empty when there are no rows** (Query, Query2): it is
   filled from the first row only, so a page cannot draw the header of an
   empty result. Fill it from `rows.Columns()` before the first row.
-- [ ] **Query1 returns nil both for no row and for an error**: a template
-  cannot tell them apart (an empty node is false in `$if` too). Left for the
-  API change (Row).
+- [x] **Query1 returns nil both for no row and for an error**: by design
+  for Row (both are false in `$if`); a template that must tell them apart
+  uses Rows, which gives `n 0` for no rows and nil for an error.
 - [x] **Duplicate column names and names with spaces** in Query2/Query1 (a
   join with `a.id` and `b.id`; `Footprint Ref`): the author aliases them with
   `as`, but a duplicate hides the other silently (`p.id` gives the first). A
@@ -46,33 +46,26 @@ section).
   `context.Background()` with the timeout. Take the request context when the
   caller has one (a template call has none today: needs a way for gserver to
   pass it).
-- [ ] **Configure/Close during a query** closes the pool under it ("database is
-  closed"). Documented; could be avoided by closing old pools after a grace
-  period or reference count.
+- [x] **Configure/Close during a query** closed the pool under it ("database
+  is closed"). Configure and Add now close a replaced pool after the timeout
+  and a second, when the queries that got it are over. Close (shutdown)
+  still closes at once.
 - [x] **Pool sizes are hard-coded** (10 open, 4 idle, 5 min lifetime): now
   `maxopen`, `maxidle` and `lifetime` per connection, with those defaults; a
   change applies to a pool that is kept.
 
 ## API
 
-Query/Query2/Query1 say nothing about what they return, and all template uses
-are Query2. The README's "test `q.rows[0].part`, `q.rows[0]` alone is true
-without rows" is a workaround for a missing count. Conns is new (one commit,
-used by the gserver plugin and the intranet demo), so a change is cheap now.
-
-- [ ] Connection as a path, through ogdl's `Memberer`: `sql.parts.Rows(q, ...)`
-  instead of `sql.Query2("parts", q, ...)`.
-- [ ] Rename: `Query2` -> `Rows`, `Query1` -> `Row`; `Query` (positional) ->
-  `Table` or remove. Add `Value` (one scalar, e.g. a count). Keep `Query2` as
-  a deprecated alias for a release.
-- [ ] Result: `columns` always filled, `n` (number of rows), `rows`. A failed
-  query stays nil plus a log line (database errors on a page reveal the
-  schema).
-- [x] Replace the `f`/`tb`/`wk`/`wv` form protocol of Exec: done, statement
-  plus arguments (see Security).
-- [ ] Update the gserver plugin doc (gosqlctx.go), the intranet README and
-  demo/site/parts.htm together (done for Exec and `.var`; the intranet needs
-  golib and gserver bumped and re-vendored to match its README).
+- [x] Connection as a member, through ogdl's `Memberer`:
+  `$sql.parts.Rows(q, ...)`, `.Row`, `.Value`, `.Exec` on a `*Conn`.
+  `Conns.Conn(name)` gives one to Go callers. Needs ogdl v2.3.0 (golib's
+  go.mod raised to it; gserver and intranet already had it).
+- [x] Rows (was Query2) gives `columns`, `n` and `rows`; Row (was Query1);
+  Value (one value, e.g. a count). Query, Query2, Query1 and Conns.Exec stay
+  as deprecated forms that name the connection as their first argument.
+- [x] gserver plugin doc and test, intranet README, demo config and
+  parts.htm use the new form.
+- [ ] Remove the deprecated forms once no template uses them.
 
 ## Db (sql.go), the old API
 
@@ -97,15 +90,12 @@ Deprecated (`// Deprecated:` on Db and Open). Remove once no user is left
 
 ## Outside gosql, found in the same review
 
-- [ ] **gserver: shared context leaks between requests.**
-  `SessionContext.Graph()` copies only the top level of the server context;
-  nested nodes are shared. `$(brand.name=user)` in one request changes
-  `brand.name` for every later request until reload (reproduced), and two
-  requests doing it at once race. The same holds for assignments through a
-  loop variable over a shared list. Top-level assignments such as
-  `$(q=sql.Query2(...))` are per request and safe. Fix in ogdl (frozen nodes
-  that `target()` refuses to write into, or copy on first write) rather than
-  a deep copy per request.
+- [x] **gserver: shared context leaked between requests.**
+  `SessionContext.Graph()` copied only the top level of the server context;
+  `$(brand.name=user)` in one request changed `brand.name` for every later
+  request until reload, and concurrent requests raced. Fixed in gserver:
+  Graph clones the parent entries (ogdl's Node.Clone; data values shared),
+  about 1 µs a request for the intranet's context.
 - [x] **`.var` in Markdown** (golib/document) evaluated expressions with the
   whole request context: any Markdown file in a repository could call
   `sql.*`, including Exec on writable tables. Disabled (commented out in

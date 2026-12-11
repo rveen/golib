@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,7 +19,17 @@ import (
 //
 // One Conns value is shared by all requests, so it holds no per-request state:
 // every call names the connection it uses, and each connection is a pool
-// (*sql.DB) that is opened on first use and kept open. Templates never open or
+// (*sql.DB) that is opened on first use and kept open. A template reaches a
+// connection as a member, and passes the values for the placeholders of the
+// statement as arguments:
+//
+//	$(q=sql.parts.Rows("select part, stock from parts where part like ?", R.q))
+//	$(p=sql.parts.Row("select * from parts where part = ?", R.part))
+//	$(n=sql.parts.Value("select count(*) from parts"))
+//	$sql.parts.Exec("update parts set stock = ? where part = ?", R.stock, R.part)
+//
+// A connection named like a method of Conns (Close, Configure, ...) cannot be
+// reached this way: name it otherwise. Templates never open or
 // close connections, and the DSNs (with their passwords) live in the server
 // configuration instead of in the pages.
 //
@@ -112,8 +123,8 @@ func NewConns(cfg *ogdl.Node) *Conns {
 
 // Configure replaces the connection definitions with those in cfg, the `sql`
 // section. Pools of connections whose driver and DSN are unchanged are kept;
-// the others are closed (database/sql lets running queries finish first; a
-// query that got the pool just before may fail with "database is closed").
+// the others are closed once the queries that may still use them are over
+// (after the timeout).
 func (c *Conns) Configure(cfg *ogdl.Node) {
 	timeout := defaultTimeout
 	defs := map[string]*conn{}
@@ -152,6 +163,7 @@ func (c *Conns) Configure(cfg *ogdl.Node) {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	grace := max(c.timeout, timeout)
 	c.timeout = timeout
 	for name, old := range c.conns {
 		if def, ok := defs[name]; ok && def.driver == old.driver && def.dsn == old.dsn {
@@ -160,10 +172,21 @@ func (c *Conns) Configure(cfg *ogdl.Node) {
 				def.pool.apply(def.db)
 			}
 		} else if old.db != nil {
-			old.db.Close()
+			closeLater(old.db, grace)
 		}
 	}
 	c.conns = defs
+}
+
+// closeAfter is how long a replaced pool stays open: the longest a query
+// that got it just before may still run (every query is bounded by the
+// timeout), and a second. A variable for the tests.
+var closeAfter = func(timeout time.Duration) time.Duration { return timeout + time.Second }
+
+// closeLater closes a pool that Configure or Add replaced, once the queries
+// that may still use it are over.
+func closeLater(db *sql.DB, timeout time.Duration) {
+	time.AfterFunc(closeAfter(timeout), func() { db.Close() })
 }
 
 // Add defines (or redefines) a connection. It is the programmatic form of a
@@ -177,13 +200,15 @@ func (c *Conns) Add(name, driver, dsn string, write bool) {
 			def.db = old.db
 			def.pool.apply(def.db)
 		} else {
-			old.db.Close()
+			closeLater(old.db, c.timeout)
 		}
 	}
 	c.conns[name] = def
 }
 
-// Close closes all pools. The connections stay defined and reopen on next use.
+// Close closes all pools at once, for a shutdown: a query running on one fails
+// with "database is closed". The connections stay defined and reopen on next
+// use.
 func (c *Conns) Close() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -283,77 +308,97 @@ func (c *Conns) query(name, q string, a []any, head func(cols []string), row fun
 	return true
 }
 
-// Query runs q with the arguments a (for the ? placeholders in q) and returns
+// Conn is one named connection of a Conns, as a template reaches it:
+// $sql.parts is the connection parts. Its methods run statements on it.
+type Conn struct {
+	c    *Conns
+	name string
+}
+
+// Conn returns the connection name. It need not be defined: a call on an
+// undefined connection logs it and fails as a failed query does.
+func (c *Conns) Conn(name string) *Conn { return &Conn{c: c, name: name} }
+
+// connsMethods are the method names of *Conns, which Member leaves to them.
+var connsMethods = func() map[string]bool {
+	m := map[string]bool{}
+	t := reflect.TypeOf((*Conns)(nil))
+	for i := 0; i < t.NumMethod(); i++ {
+		m[t.Method(i).Name] = true
+	}
+	return m
+}()
+
+// Member makes each connection a member of Conns for templates, so that
+// $sql.parts.Rows(...) runs on the connection parts (ogdl asks a Memberer
+// before the methods). A name that is neither a connection nor a method of
+// Conns is logged, to catch a misspelt connection.
+func (c *Conns) Member(name string) (any, bool) {
+	c.mu.Lock()
+	_, ok := c.conns[name]
+	c.mu.Unlock()
+	if ok {
+		return c.Conn(name), true
+	}
+	if !connsMethods[name] {
+		log.Printf("gosql: unknown connection %q", name)
+	}
+	return nil, false
+}
+
+// Rows runs q with the arguments a (for the placeholders in q) and returns
 //
 //	columns
 //	  col1
 //	  ...
-//	rows
-//	  -
-//	    value1
-//	    ...
-//
-// or nil on error.
-func (c *Conns) Query(name, q string, a ...any) *ogdl.Node {
-	r := ogdl.New(nil)
-	cn := r.Add("columns")
-	rr := r.Add("rows")
-	ok := c.query(name, q, a, func(cols []string) {
-		for _, col := range cols {
-			cn.Add(col)
-		}
-	}, func(vals []string) bool {
-		n := rr.Add("-")
-		for _, v := range vals {
-			n.Add(v)
-		}
-		return true
-	})
-	if !ok {
-		return nil
-	}
-	return r
-}
-
-// Query2 is Query, but each row holds column/value pairs, so that templates
-// can write $row.Column:
-//
+//	n 2
 //	rows
 //	  -
 //	    col1 value1
 //	    ...
-func (c *Conns) Query2(name, q string, a ...any) *ogdl.Node {
+//	  -
+//	    ...
+//
+// so that a template writes $q.n for the number of rows (0 is false in $if)
+// and $row.col1 in a loop over $q.rows. columns is given also without rows.
+// Values are strings, NULL is "". On error Rows returns nil and logs why.
+func (d *Conn) Rows(q string, a ...any) *ogdl.Node {
 	r := ogdl.New(nil)
 	cn := r.Add("columns")
+	nn := r.Add("n")
 	rr := r.Add("rows")
 	var cols []string
-	ok := c.query(name, q, a, func(cs []string) {
+	n := int64(0)
+	ok := d.c.query(d.name, q, a, func(cs []string) {
 		cols = cs
-		checkNames(name, q, cols)
+		checkNames(d.name, q, cols)
 		for _, col := range cols {
 			cn.Add(col)
 		}
 	}, func(vals []string) bool {
-		n := rr.Add("-")
+		row := rr.Add("-")
 		for i, v := range vals {
-			n.Add(cols[i]).Add(v)
+			row.Add(cols[i]).Add(v)
 		}
+		n++
 		return true
 	})
 	if !ok {
 		return nil
 	}
+	nn.Add(n)
 	return r
 }
 
-// Query1 returns the first row of q as column/value pairs, or nil if there is
-// none or on error.
-func (c *Conns) Query1(name, q string, a ...any) *ogdl.Node {
+// Row returns the first row of q as column/value pairs ($p.col1), or nil if
+// there is none or on error (logged). A template that must tell the two apart
+// uses Rows, which gives n 0 for no rows and nil for an error.
+func (d *Conn) Row(q string, a ...any) *ogdl.Node {
 	var g *ogdl.Node
 	var cols []string
-	c.query(name, q, a, func(cs []string) {
+	d.c.query(d.name, q, a, func(cs []string) {
 		cols = cs
-		checkNames(name, q, cols)
+		checkNames(d.name, q, cols)
 	}, func(vals []string) bool {
 		g = ogdl.New(nil)
 		for i, v := range vals {
@@ -364,34 +409,34 @@ func (c *Conns) Query1(name, q string, a ...any) *ogdl.Node {
 	return g
 }
 
-// checkNames logs the column names of q that occur more than once: in a row
-// of column/value pairs, $row.name reads the first of them only. A template
-// gives them distinct names with `as`.
-func checkNames(name, q string, cols []string) {
-	seen := make(map[string]bool, len(cols))
-	for _, col := range cols {
-		if seen[col] {
-			log.Printf("gosql: query on %q: column %q occurs more than once (use as): %s", name, col, q)
+// Value returns the first column of the first row of q as a string (NULL is
+// ""), such as a count, or nil if there is no row or on error (logged).
+func (d *Conn) Value(q string, a ...any) any {
+	var v any
+	d.c.query(d.name, q, a, func([]string) {}, func(vals []string) bool {
+		if len(vals) > 0 {
+			v = vals[0]
 		}
-		seen[col] = true
-	}
+		return false
+	})
+	return v
 }
 
 // ErrNotWritable is returned by Exec on a connection without write.
 var ErrNotWritable = errors.New("connection not writable")
 
 // Exec runs the statement q (insert, update, delete, ...) with the arguments a
-// for its placeholders, as Query does, on a connection that has write in its
+// for its placeholders, as Rows does, on a connection that has write in its
 // configuration:
 //
-//	$sql.Exec("mahle", "update PartNotes set note = ? where code = ?", R.note, R.code)
+//	$sql.mahle.Exec("update PartNotes set note = ? where code = ?", R.note, R.code)
 //
 // The template writes the statement and passes the request's values as
 // arguments, never pasted into it. Which tables a connection may change is
 // up to the grants of its database account. Exec logs the statement but not
 // the values, which may be personal data.
-func (c *Conns) Exec(name, q string, a ...any) error {
-	err := c.exec(name, q, a)
+func (d *Conn) Exec(q string, a ...any) error {
+	err := d.c.exec(d.name, q, a)
 	if err != nil {
 		log.Println(err)
 	}
@@ -418,3 +463,68 @@ func (c *Conns) exec(name, q string, a []any) error {
 	}
 	return nil
 }
+
+// checkNames logs the column names of q that occur more than once: in a row
+// of column/value pairs, $row.name reads the first of them only. A template
+// gives them distinct names with `as`.
+func checkNames(name, q string, cols []string) {
+	seen := make(map[string]bool, len(cols))
+	for _, col := range cols {
+		if seen[col] {
+			log.Printf("gosql: query on %q: column %q occurs more than once (use as): %s", name, col, q)
+		}
+		seen[col] = true
+	}
+}
+
+// The calls that name the connection as their first argument, from before
+// Conn.
+
+// Query returns the rows of q with their values by position:
+//
+//	columns
+//	  col1
+//	  ...
+//	rows
+//	  -
+//	    value1
+//	    ...
+//
+// or nil on error.
+//
+// Deprecated: use Rows ($sql.name.Rows), whose rows have column/value pairs.
+func (c *Conns) Query(name, q string, a ...any) *ogdl.Node {
+	r := ogdl.New(nil)
+	cn := r.Add("columns")
+	rr := r.Add("rows")
+	ok := c.query(name, q, a, func(cols []string) {
+		for _, col := range cols {
+			cn.Add(col)
+		}
+	}, func(vals []string) bool {
+		n := rr.Add("-")
+		for _, v := range vals {
+			n.Add(v)
+		}
+		return true
+	})
+	if !ok {
+		return nil
+	}
+	return r
+}
+
+// Query2 is Rows on the connection name.
+//
+// Deprecated: use $sql.name.Rows(q, ...).
+func (c *Conns) Query2(name, q string, a ...any) *ogdl.Node { return c.Conn(name).Rows(q, a...) }
+
+// Query1 is Row on the connection name.
+//
+// Deprecated: use $sql.name.Row(q, ...).
+func (c *Conns) Query1(name, q string, a ...any) *ogdl.Node { return c.Conn(name).Row(q, a...) }
+
+// Exec is Exec on the connection name.
+//
+// Deprecated: use $sql.name.Exec(q, ...).
+func (c *Conns) Exec(name, q string, a ...any) error { return c.Conn(name).Exec(q, a...) }
