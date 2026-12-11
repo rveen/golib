@@ -50,7 +50,9 @@ func (fn *FNode) vcsDelegate(typ, first string) error {
 	} else {
 		err = fn2.svnGet(path)
 	}
+	start := fn.Root // get() has already put back any earlier repository's
 	*fn = *fn2
+	fn.root = start
 	return err
 }
 

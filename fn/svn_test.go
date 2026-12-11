@@ -10,7 +10,7 @@ import (
 
 func TestSvnDir(t *testing.T) {
 
-	fnode := New("/files/go/src/github.com/rveen/golib/fn/test/svn")
+	fnode := New(filepath.Join(testRoot, "svn"))
 
 	if err := fnode.svnDir(); err != nil {
 		t.Fatal(err)
@@ -21,7 +21,7 @@ func TestSvnDir(t *testing.T) {
 
 func TestSvnInfo(t *testing.T) {
 
-	fnode := New("/files/go/src/github.com/rveen/golib/fn/test/svn")
+	fnode := New(filepath.Join(testRoot, "svn"))
 
 	fnode.Path = "adir/dir.go"
 
@@ -38,7 +38,7 @@ func TestSvnInfo(t *testing.T) {
 
 func TestSvnType(t *testing.T) {
 
-	fnode := New("/files/go/src/github.com/rveen/golib/fn/test/svn")
+	fnode := New(filepath.Join(testRoot, "svn"))
 
 	for path, want := range map[string]string{"": "dir", "adir": "dir", "adir/dir.go": "file", "nope": ""} {
 		fnode.Path = path
@@ -50,7 +50,7 @@ func TestSvnType(t *testing.T) {
 
 func TestSvnLog(t *testing.T) {
 
-	fnode := New("/files/go/src/github.com/rveen/golib/fn/test/svn")
+	fnode := New(filepath.Join(testRoot, "svn"))
 
 	fnode.Path = "adir/dir.go"
 

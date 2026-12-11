@@ -15,7 +15,7 @@ go test -run TestGetDir
 go build ./...
 ```
 
-Note: tests reference hardcoded paths under `/files/go/src/github.com/rveen/golib/fn/test/`, which is the expected working environment.
+Note: tests find their fixtures in `test/` beside the source files (only files tracked in git are used); the SVN and Git tests build throwaway repositories and need `svn`, `svnadmin` and `git`.
 
 ## Architecture
 

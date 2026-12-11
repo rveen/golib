@@ -44,24 +44,25 @@ Each was confirmed by running the package, not only by reading it.
 |---|---|---|---|
 | 1 | High if a site lives in a repository | The "no segment starting with `.`" rule only covered segments walked on disk. `repo.git/.conf/config.ogdl` was served while the same path on disk was refused (gserver keeps site configuration in `.conf/`). The `_name_end` and `~` wildcards copied unchecked segments into `Params`. | Fixed: every segment is checked before the walk. |
 | 2 | Medium | Any entry starting with `_` was a wildcard *directory*, files included. With a `_header.htm` partial beside an index, `missing.js` failed with "open /abs/path/_header.htm: not a directory": no 404, and an absolute path leaked to the client by gserver's static handler. | Fixed: only directories are wildcards. |
-| 3 | Medium | `GetRaw` sets `Type` to `"file"` even for directories and on error, so the check `f.Type == "dir"` in `formats/nomo/plugin/plugin.go:63` is never true. | Open (harmless today: nomo only acts on `.nomo` files). |
+| 3 | Medium | `GetRaw` sets `Type` to `"file"` even for directories and on error, so the check `f.Type == "dir"` in `formats/nomo/plugin/plugin.go:63` is never true. | Fixed: a directory without an index stays `"dir"`; on error `Type` is left as found. |
 | 4 | Medium | Inside repositories, `GetRaw` and `GetMeta` were ignored: `GetMeta` read the whole file, which gserver's static handler then read again. | Fixed. |
 | 5 | Medium (performance, denial of service) | `svnLog` launched one `svn info` per log entry, with no limit; no svn command had a timeout. | Fixed: renames traced from the copy information `svn log -v` already gives, `--limit 1000`, 30 s timeout on every svn and git command. |
-| 6 | Low | A repository directory with `index.ogdl` comes back as `"data_dir"` with its listing replaced by the index data; gserver has no `"data_dir"` case and serves the raw bytes with an empty MIME type. | Open: part of unifying the directory shape. |
+| 6 | Low | A repository directory with `index.ogdl` comes back as `"data_dir"` with its listing replaced by the index data; gserver has no `"data_dir"` case and serves the raw bytes with an empty MIME type. Likewise `index.html` in a repository comes back as `"file_dir"`, served as raw bytes with no MIME type. | Open: part of unifying the directory shape (API change 2), which needs a decision. |
 | 7 | Low | `svnMessages` built `"file:///"+root` by hand (no escaping). | Fixed: uses `svnURL`. Did not reproduce with a space; `%` or `#` untested. |
 | 8 | Low | `svnDir` ignored an error reading the index; Git returned it. | Fixed. |
 | 9 | Low | A directory in an embedded `fs.FS` that looked like a repository was handed to `svnlook`/`git` with a path relative to the working directory. | Fixed: repositories are recognised on disk only. |
 | 10 | Low | The library logged every SVN request (three lines per file). | Fixed: debug logging removed; two real degradations still log (missing commit messages, incomplete Git listing). |
 | 11 | Low | `fileType` was case-sensitive while the index choice is not: `README.MD` was chosen as the readme, then served raw. | Fixed. |
+| 12 | Low | A section that does not exist (`doc/no-such-section`) answers with an empty document and no error, so gserver serves an empty page with 200. | Open. |
 
 ### Found in gserver
 
-| Severity | Defect |
-|---|---|
-| High if the static handler serves a tree with repositories | `staticHandler` streams `os.Open(file.Path)` when `Type == "file"` and `RootFs == nil`. Inside a repository `Path` is repository-relative (`/etc/passwd` for a file committed at `etc/passwd`), so it opens that path on the host. Check `strings.HasPrefix(file.Path, file.Root)` or that the node is not from a repository before streaming. |
-| Medium | Static handler: status from `errors.Is(err, fs.ErrNotExist)` (404) instead of always 500, and no error text to the client. |
-| Low | `Process` has no `"data_dir"` case (#6). |
-| Low | Interceptors get the shared `srv.Root`; pass a copy. |
+| Severity | Defect | Status |
+|---|---|---|
+| High if the static handler serves a tree with repositories | `staticHandler` streamed `os.Open(file.Path)` when `Type == "file"` and `RootFs == nil`. Inside a repository `Path` is repository-relative (`/etc/passwd` for a file committed at `etc/passwd`), so it opened that path on the host. Confirmed: the old handler served the host file. | Fixed in gserver `5a3db58` (merged `9c2ca99`): streams only a file on disk under the site root. |
+| Medium | Static handler answered 500 for every error, missing files included, with the error text as the body. Repository files also failed: the full read reused the node `GetMeta` had moved into the repository. | Fixed in the same commit: 404 when `errors.Is(err, fs.ErrNotExist)`, 500 otherwise, details logged only; full read from a fresh node. Needs golib `76a1537` or later (gserver bumped in `6c494ca`). |
+| Low | `Process` has no `"data_dir"` case (#6). | Open, with #6. |
+| Low | Interceptors got the shared `srv.Root`: a `Get` on it from a plugin changed it for every request at once. | Fixed on gserver branch `interceptor-root-copy`: each interceptor gets its own copy. |
 
 ## Structure and performance (internal, not done)
 
@@ -77,23 +78,38 @@ Each was confirmed by running the package, not only by reading it.
 
 ## Tests
 
-- `TestGetDataSubPath` fails in this checkout only: an empty, untracked
-  `test/data/` directory hides `data.ogdl`, because an existing directory
-  wins over an inferred extension. Delete the directory, and document that
-  precedence.
-- `get_test.go`: all 7 tests are skipped ("fixtures not present", though they
-  are), assert nothing and use an absolute path. Rewrite in the
-  `siteRoot()` style of `index_fallback_test.go`.
+- Done: `TestGetDataSubPath` failed in one checkout because an empty,
+  untracked `test/data/` directory hid `data.ogdl`; the directory is
+  removed. The precedence is real: an existing directory wins over a file
+  found by adding an extension.
+- Done: `get_test.go` was all skipped, asserted nothing and used an absolute
+  path. It now asserts, and uses only fixtures tracked in git, found beside
+  the source. The SVN tests no longer use an absolute path either.
 - `review_regress_test.go` covers the fixes above.
 
 ## API changes worth making
 
-1. `Get` resets its result fields and leaves `Root` alone, removing the
-   copy-before-Get ritual and the shared-root hazard in httphook.
-2. One result shape for "directory with an index" on disk and in
-   repositories; delete gserver's `readme.md` special case and `isDirType`,
-   and fix #6.
+1. Done: every `Get` starts afresh. No field from an earlier `Get` on the
+   same node carries over, and a `Get` after one into a repository starts
+   from the original root again. After a `Get` into a repository, `Root`
+   still names the repository: gserver's static handler relies on that to
+   tell repository nodes apart. Callers sharing one root between requests
+   must still copy it, since `Get` writes to the node.
+2. Open, needs a decision: one result shape for "directory with an index"
+   on disk and in repositories. Today on disk `index.md` gives a
+   `"document"` (rendered with the document template) and `readme.md` a
+   `"document"` that gserver turns into `"document_dir"`; in a repository
+   both give `"document_dir"`, and `index.html` gives `"file_dir"`. Sites
+   have `document_dir` templates (the intranet site does), so unifying
+   changes how repository pages render. Doing it would remove gserver's
+   `readme.md` special case and `isDirType`, and fix #6.
 
 Not worth it now: the root/node split, typed constants, `Open`/streaming,
 `GetContext`, rewriting `get()`. Revisit only on a concrete need (large files
 served from repositories, hung repository commands).
+
+## Other callers
+
+trukeio/trukenet/server imports fn directly and trukeio/intranet vendors
+gserver v3 and fn; both still use golib from before these fixes. Bump or
+re-vendor them to get the path checks and the static handler fix.

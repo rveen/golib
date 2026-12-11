@@ -21,7 +21,7 @@ func TestGetDataSubPath(t *testing.T) {
 // A path continuing past a plain file is a 404, not a panic.
 func TestGetPathAfterFile(t *testing.T) {
 	f := New(testRoot)
-	err := f.Get("test.pdf/x")
+	err := f.Get("adir/test.go/x")
 	if err == nil || !strings.HasPrefix(err.Error(), "404") {
 		t.Errorf("err = %v, want 404", err)
 	}
