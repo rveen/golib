@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -29,12 +29,23 @@ import (
 //	  mahle
 //	    driver mysql
 //	    dsn "user:password@tcp(localhost:3306)/mahle"
+//	    maxopen 10
+//	    maxidle 4
+//	    lifetime 5m
 //	    write
-//	      AltiumComponents
-//	      PartNotes
 //
-// timeout bounds every query and statement (default 10s). write lists the
-// tables that Exec may change; a connection without it is read-only for Exec.
+// timeout bounds every query and statement (default 10s). maxopen, maxidle and
+// lifetime size the pool of a connection (defaults 10, 4 and 5m; lifetime
+// stays below the usual MySQL wait_timeout, so that idle connections are
+// recycled here before the server drops them). write lets Exec run
+// statements on the connection; without it Exec refuses them. It does not
+// stop a query from changing data: what a connection may change is up to the
+// grants of its database account, which should be no more than its pages
+// need.
+//
+// Placeholders are those of the driver: ? for MySQL and MariaDB and for SQL
+// Server through the driver name mssql; the driver name sqlserver wants @p1,
+// @p2, ...
 type Conns struct {
 	mu      sync.Mutex
 	timeout time.Duration
@@ -44,11 +55,51 @@ type Conns struct {
 type conn struct {
 	driver string
 	dsn    string
-	write  map[string]bool
+	write  bool
+	pool   poolSize
 	db     *sql.DB // nil until first use
 }
 
+// poolSize is the sizing of a connection's pool.
+type poolSize struct {
+	maxOpen, maxIdle int
+	lifetime         time.Duration
+}
+
 const defaultTimeout = 10 * time.Second
+
+var defaultPool = poolSize{maxOpen: 10, maxIdle: 4, lifetime: 5 * time.Minute}
+
+func (p poolSize) apply(db *sql.DB) {
+	db.SetMaxOpenConns(p.maxOpen)
+	db.SetMaxIdleConns(p.maxIdle)
+	db.SetConnMaxLifetime(p.lifetime)
+}
+
+// readPool reads maxopen, maxidle and lifetime from the definition n of
+// connection name; a missing or bad value keeps the default.
+func readPool(name string, n *ogdl.Node) poolSize {
+	p := defaultPool
+	readInt := func(key string, v *int) {
+		if k := n.Node(key); k != nil {
+			if i, err := strconv.Atoi(k.String()); err == nil && i >= 0 {
+				*v = i
+			} else {
+				log.Printf("gosql: connection %q: bad %s %q, using %d", name, key, k.String(), *v)
+			}
+		}
+	}
+	readInt("maxopen", &p.maxOpen)
+	readInt("maxidle", &p.maxIdle)
+	if k := n.Node("lifetime"); k != nil {
+		if d, err := time.ParseDuration(k.String()); err == nil && d >= 0 {
+			p.lifetime = d
+		} else {
+			log.Printf("gosql: connection %q: bad lifetime %q, using %v", name, k.String(), p.lifetime)
+		}
+	}
+	return p
+}
 
 // NewConns returns a Conns configured from cfg, the `sql` section of the
 // configuration (its children are timeout and the connections). cfg may be
@@ -80,15 +131,19 @@ func (c *Conns) Configure(cfg *ogdl.Node) {
 			def := &conn{
 				driver: n.Node("driver").String(),
 				dsn:    n.Node("dsn").String(),
-				write:  map[string]bool{},
+				pool:   readPool(name, n),
 			}
 			if def.driver == "" || def.dsn == "" {
 				log.Printf("gosql: connection %q needs driver and dsn; ignored", name)
 				continue
 			}
 			if w := n.Node("write"); w != nil {
-				for _, t := range w.Out {
-					def.write[t.ThisString()] = true
+				def.write = true
+				if len(w.Out) > 0 {
+					// The table list of earlier versions. Exec now runs the
+					// template's statement, so the tables are not checked.
+					log.Printf("gosql: connection %q: write takes no tables any more; "+
+						"the connection is writable, limited by its account's grants", name)
 				}
 			}
 			defs[name] = def
@@ -101,6 +156,9 @@ func (c *Conns) Configure(cfg *ogdl.Node) {
 	for name, old := range c.conns {
 		if def, ok := defs[name]; ok && def.driver == old.driver && def.dsn == old.dsn {
 			def.db = old.db
+			if def.db != nil && def.pool != old.pool {
+				def.pool.apply(def.db)
+			}
 		} else if old.db != nil {
 			old.db.Close()
 		}
@@ -109,17 +167,15 @@ func (c *Conns) Configure(cfg *ogdl.Node) {
 }
 
 // Add defines (or redefines) a connection. It is the programmatic form of a
-// configuration entry.
-func (c *Conns) Add(name, driver, dsn string, writable ...string) {
-	def := &conn{driver: driver, dsn: dsn, write: map[string]bool{}}
-	for _, t := range writable {
-		def.write[t] = true
-	}
+// configuration entry; write is its write entry.
+func (c *Conns) Add(name, driver, dsn string, write bool) {
+	def := &conn{driver: driver, dsn: dsn, write: write, pool: defaultPool}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if old := c.conns[name]; old != nil && old.db != nil {
 		if old.driver == driver && old.dsn == dsn {
 			def.db = old.db
+			def.pool.apply(def.db)
 		} else {
 			old.db.Close()
 		}
@@ -153,11 +209,7 @@ func (c *Conns) get(name string) (*sql.DB, *conn, time.Duration, error) {
 		if err != nil {
 			return nil, nil, 0, fmt.Errorf("gosql: open %q: %w", name, err)
 		}
-		db.SetMaxOpenConns(10)
-		db.SetMaxIdleConns(4)
-		// Below the usual MySQL wait_timeout, so that idle connections are
-		// recycled here before the server drops them.
-		db.SetConnMaxLifetime(5 * time.Minute)
+		def.pool.apply(db)
 		def.db = db
 	}
 	return def.db, def, c.timeout, nil
@@ -181,10 +233,10 @@ func args(in []any) []any {
 	return out
 }
 
-// query runs q on the named connection and calls row for each row, with the
-// column names and the values as strings (NULL as ""). It logs and returns
-// false on any error.
-func (c *Conns) query(name, q string, a []any, row func(cols, vals []string) bool) bool {
+// query runs q on the named connection, calls head once with the column
+// names (also when there are no rows) and then row for each row, with the
+// values as strings (NULL as ""). It logs and returns false on any error.
+func (c *Conns) query(name, q string, a []any, head func(cols []string), row func(vals []string) bool) bool {
 	db, _, timeout, err := c.get(name)
 	if err != nil {
 		log.Println(err)
@@ -205,6 +257,7 @@ func (c *Conns) query(name, q string, a []any, row func(cols, vals []string) boo
 		log.Printf("gosql: query on %q: %v", name, err)
 		return false
 	}
+	head(cols)
 	ns := make([]sql.NullString, len(cols))
 	ptrs := make([]any, len(cols))
 	for i := range ns {
@@ -219,7 +272,7 @@ func (c *Conns) query(name, q string, a []any, row func(cols, vals []string) boo
 		for i := range ns {
 			vals[i] = ns[i].String
 		}
-		if !row(cols, vals) {
+		if !row(vals) {
 			break
 		}
 	}
@@ -245,14 +298,11 @@ func (c *Conns) Query(name, q string, a ...any) *ogdl.Node {
 	r := ogdl.New(nil)
 	cn := r.Add("columns")
 	rr := r.Add("rows")
-	first := true
-	ok := c.query(name, q, a, func(cols, vals []string) bool {
-		if first {
-			for _, col := range cols {
-				cn.Add(col)
-			}
-			first = false
+	ok := c.query(name, q, a, func(cols []string) {
+		for _, col := range cols {
+			cn.Add(col)
 		}
+	}, func(vals []string) bool {
 		n := rr.Add("-")
 		for _, v := range vals {
 			n.Add(v)
@@ -276,14 +326,14 @@ func (c *Conns) Query2(name, q string, a ...any) *ogdl.Node {
 	r := ogdl.New(nil)
 	cn := r.Add("columns")
 	rr := r.Add("rows")
-	first := true
-	ok := c.query(name, q, a, func(cols, vals []string) bool {
-		if first {
-			for _, col := range cols {
-				cn.Add(col)
-			}
-			first = false
+	var cols []string
+	ok := c.query(name, q, a, func(cs []string) {
+		cols = cs
+		checkNames(name, q, cols)
+		for _, col := range cols {
+			cn.Add(col)
 		}
+	}, func(vals []string) bool {
 		n := rr.Add("-")
 		for i, v := range vals {
 			n.Add(cols[i]).Add(v)
@@ -300,7 +350,11 @@ func (c *Conns) Query2(name, q string, a ...any) *ogdl.Node {
 // none or on error.
 func (c *Conns) Query1(name, q string, a ...any) *ogdl.Node {
 	var g *ogdl.Node
-	c.query(name, q, a, func(cols, vals []string) bool {
+	var cols []string
+	c.query(name, q, a, func(cs []string) {
+		cols = cs
+		checkNames(name, q, cols)
+	}, func(vals []string) bool {
 		g = ogdl.New(nil)
 		for i, v := range vals {
 			g.Add(cols[i]).Add(v)
@@ -310,114 +364,57 @@ func (c *Conns) Query1(name, q string, a ...any) *ogdl.Node {
 	return g
 }
 
-// identRe is what Exec accepts as a column name: letters, digits, '_' and
-// spaces (cdb has columns like `Footprint Ref`).
-var identRe = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_ ]*$`)
-
-// quoter returns the identifier quoting of a driver: backticks for MySQL,
-// standard double quotes otherwise.
-func quoter(driver string) func(string) string {
-	if driver == "mysql" {
-		return func(s string) string { return "`" + s + "`" }
+// checkNames logs the column names of q that occur more than once: in a row
+// of column/value pairs, $row.name reads the first of them only. A template
+// gives them distinct names with `as`.
+func checkNames(name, q string, cols []string) {
+	seen := make(map[string]bool, len(cols))
+	for _, col := range cols {
+		if seen[col] {
+			log.Printf("gosql: query on %q: column %q occurs more than once (use as): %s", name, col, q)
+		}
+		seen[col] = true
 	}
-	return func(s string) string { return `"` + s + `"` }
 }
 
-// ErrNotWritable is returned by Exec for a table that is not in the
-// connection's write list.
-var ErrNotWritable = errors.New("table not writable")
+// ErrNotWritable is returned by Exec on a connection without write.
+var ErrNotWritable = errors.New("connection not writable")
 
-// Exec changes one table from a form. g is the request data (R):
+// Exec runs the statement q (insert, update, delete, ...) with the arguments a
+// for its placeholders, as Query does, on a connection that has write in its
+// configuration:
 //
-//	f    insert | replace (or add) | update | delete
-//	tb   table; must be in the connection's write list
-//	obj  column/value pairs to insert or set (not used by delete)
-//	wk   key column of the row(s) to update or delete
-//	wv   its value
+//	$sql.Exec("mahle", "update PartNotes set note = ? where code = ?", R.note, R.code)
 //
-// Values are passed as placeholders, never pasted into the statement, and
-// update and delete always need wk: there is no free WHERE clause.
-func (c *Conns) Exec(name string, g *ogdl.Node) error {
-	err := c.exec(name, g)
+// The template writes the statement and passes the request's values as
+// arguments, never pasted into it. Which tables a connection may change is
+// up to the grants of its database account. Exec logs the statement but not
+// the values, which may be personal data.
+func (c *Conns) Exec(name, q string, a ...any) error {
+	err := c.exec(name, q, a)
 	if err != nil {
 		log.Println(err)
 	}
 	return err
 }
 
-func (c *Conns) exec(name string, g *ogdl.Node) error {
-	if g == nil {
-		return errors.New("gosql: Exec without data")
+func (c *Conns) exec(name, q string, a []any) error {
+	if strings.TrimSpace(q) == "" {
+		return fmt.Errorf("gosql: Exec on %q: no statement", name)
 	}
 	db, def, timeout, err := c.get(name)
 	if err != nil {
 		return err
 	}
-
-	f := g.Node("f").String()
-	tb := g.Node("tb").String()
-	if !def.write[tb] {
-		return fmt.Errorf("gosql: Exec on %q: %w: %q", name, ErrNotWritable, tb)
-	}
-
-	quote := quoter(def.driver)
-
-	var cols []string
-	var vals []any
-	if obj := g.Node("obj"); obj != nil {
-		for _, n := range obj.Out {
-			col := n.ThisString()
-			if !identRe.MatchString(col) {
-				return fmt.Errorf("gosql: Exec on %q: bad column name %q", name, col)
-			}
-			cols = append(cols, quote(col))
-			vals = append(vals, n.String())
-		}
-	}
-
-	var where string
-	var wv any
-	if f == "update" || f == "delete" {
-		wk := g.Node("wk").String()
-		if !identRe.MatchString(wk) {
-			return fmt.Errorf("gosql: Exec %s on %q: bad or missing key column %q", f, name, wk)
-		}
-		where = " WHERE " + quote(wk) + " = ?"
-		wv = g.Node("wv").String()
-	}
-
-	var q string
-	var a []any
-	switch f {
-	case "insert", "replace", "add":
-		if len(cols) == 0 {
-			return fmt.Errorf("gosql: Exec %s on %q: no columns", f, name)
-		}
-		verb := "INSERT"
-		if f != "insert" {
-			verb = "REPLACE"
-		}
-		marks := strings.TrimSuffix(strings.Repeat("?, ", len(cols)), ", ")
-		q = verb + " INTO " + quote(tb) + " (" + strings.Join(cols, ", ") + ") VALUES (" + marks + ")"
-		a = vals
-	case "update":
-		if len(cols) == 0 {
-			return fmt.Errorf("gosql: Exec update on %q: no columns", name)
-		}
-		q = "UPDATE " + quote(tb) + " SET " + strings.Join(cols, " = ?, ") + " = ?" + where
-		a = append(vals, wv)
-	case "delete":
-		q = "DELETE FROM " + quote(tb) + where
-		a = []any{wv}
-	default:
-		return fmt.Errorf("gosql: Exec on %q: unknown operation %q", name, f)
+	if !def.write {
+		return fmt.Errorf("gosql: Exec on %q: %w", name, ErrNotWritable)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	log.Printf("gosql.Exec on %q: %s %q", name, q, a)
-	if _, err := db.ExecContext(ctx, q, a...); err != nil {
-		return fmt.Errorf("gosql: Exec on %q: %w", name, err)
+	log.Printf("gosql.Exec on %q: %s (%d values)", name, q, len(a))
+	if _, err := db.ExecContext(ctx, q, args(a)...); err != nil {
+		return fmt.Errorf("gosql: Exec on %q: %w: %s", name, err, q)
 	}
 	return nil
 }

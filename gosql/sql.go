@@ -2,6 +2,7 @@ package gosql
 
 import (
 	"database/sql"
+	"errors"
 	"log"
 	"strings"
 
@@ -11,10 +12,19 @@ import (
 	"github.com/rveen/ogdl/v2"
 )
 
+// Db is a single connection pool, with methods that take whole SQL
+// statements.
+//
+// Deprecated: Db pastes values into its statements (Exec builds them from
+// the request, quotes included), so it is open to SQL injection, and one Db
+// in a shared template context is shared by all requests. Use Conns.
 type Db struct {
 	Db *sql.DB
 }
 
+// Open opens a Db.
+//
+// Deprecated: use Conns.
 func Open(typ, uri string) (*Db, error) {
 
 	var db Db
@@ -36,13 +46,26 @@ func (db *Db) Open(typ, uri string) error {
 }
 
 func (db *Db) Close() {
+	if db.Db == nil {
+		return
+	}
 	db.Db.Close()
 	db.Db = nil
 }
 
+// errNotOpen is returned by Db.Exec before Open.
+var errNotOpen = errors.New("gosql: database not open")
+
 func (db *Db) Exec(g *ogdl.Node) error {
 
 	var err error
+
+	if db.Db == nil {
+		return errNotOpen
+	}
+	if g == nil {
+		return errors.New("gosql: Exec without data")
+	}
 
 	f := g.Node("f").String()
 	tb := g.Node("tb").String()
@@ -52,11 +75,14 @@ func (db *Db) Exec(g *ogdl.Node) error {
 	ii := strings.Split(ints, ",")
 
 	obj := g.Node("obj")
+	if (f != "delete") && (obj == nil || len(obj.Out) == 0) {
+		return errors.New("gosql: Exec " + f + " without obj")
+	}
 
 	fields := ""
 	values := ""
 	upd := ""
-	for _, f := range obj.Out {
+	for _, f := range objOut(obj) {
 
 		fname := f.ThisString()
 
@@ -79,9 +105,11 @@ func (db *Db) Exec(g *ogdl.Node) error {
 			upd += "'" + f.String() + "'"
 		}
 	}
-	fields = fields[2:]
-	values = values[2:]
-	upd = upd[2:]
+	if fields != "" {
+		fields = fields[2:]
+		values = values[2:]
+		upd = upd[2:]
+	}
 
 	switch f {
 	case "add":
@@ -107,9 +135,27 @@ func (db *Db) Exec(g *ogdl.Node) error {
 		q := "UPDATE " + tb + " SET " + upd + " WHERE " + where
 		log.Printf("gosql.Exec: %s\n", q)
 		_, err = db.Db.Exec(q)
+
+	default:
+		err = errors.New("gosql: Exec: unknown operation " + f)
 	}
 
 	return err
+}
+
+// objOut returns the children of obj, which may be nil.
+func objOut(obj *ogdl.Node) []*ogdl.Node {
+	if obj == nil {
+		return nil
+	}
+	return obj.Out
+}
+
+// rowsErr logs an error that ended the iteration of rows early.
+func rowsErr(rows *sql.Rows) {
+	if err := rows.Err(); err != nil {
+		log.Println("Error reading rows: " + err.Error())
+	}
 }
 
 func (db *Db) Query(q string) *ogdl.Node {
@@ -119,12 +165,6 @@ func (db *Db) Query(q string) *ogdl.Node {
 	}
 
 	rows, err := db.Db.Query(q)
-	if err != nil {
-		log.Println("Error reading rows: " + err.Error())
-		return nil
-	}
-	defer rows.Close()
-
 	if err != nil {
 		log.Println("Error reading rows: " + err.Error())
 		return nil
@@ -175,6 +215,7 @@ func (db *Db) Query(q string) *ogdl.Node {
 			n.Add(v)
 		}
 	}
+	rowsErr(rows)
 
 	return r
 }
@@ -187,12 +228,6 @@ func (db *Db) Query2(q string) *ogdl.Node {
 	}
 
 	rows, err := db.Db.Query(q)
-	if err != nil {
-		log.Println("Error reading rows: " + err.Error())
-		return nil
-	}
-	defer rows.Close()
-
 	if err != nil {
 		log.Println("Error reading rows: " + err.Error())
 		return nil
@@ -242,6 +277,7 @@ func (db *Db) Query2(q string) *ogdl.Node {
 			n.Add(cols[i]).Add(v)
 		}
 	}
+	rowsErr(rows)
 
 	return r
 }
@@ -249,6 +285,9 @@ func (db *Db) Query2(q string) *ogdl.Node {
 // Return all results in a list of lists and a separated list of columns
 func (db *Db) QueryToMaps(q string) []map[string]string {
 
+	if db.Db == nil {
+		return nil
+	}
 	rows, err := db.Db.Query(q)
 	if err != nil {
 		return nil
@@ -292,6 +331,7 @@ func (db *Db) QueryToMaps(q string) []map[string]string {
 		r = append(r, m)
 
 	}
+	rowsErr(rows)
 
 	return r
 }
@@ -299,6 +339,9 @@ func (db *Db) QueryToMaps(q string) []map[string]string {
 // Return all results in a list of lists and a separated list of columns
 func (db *Db) QueryToList(q string) ([][]string, []string) {
 
+	if db.Db == nil {
+		return nil, nil
+	}
 	rows, err := db.Db.Query(q)
 	if err != nil {
 		return nil, nil
@@ -342,6 +385,7 @@ func (db *Db) QueryToList(q string) ([][]string, []string) {
 		r = append(r, vv)
 
 	}
+	rowsErr(rows)
 
 	return r, cols
 }
@@ -349,6 +393,9 @@ func (db *Db) QueryToList(q string) ([][]string, []string) {
 // Return 1 result (the query should return 1 in the first place)
 func (db *Db) Query1ToMap(q string) map[string]string {
 
+	if db.Db == nil {
+		return nil
+	}
 	rows, err := db.Db.Query(q)
 	if err != nil {
 		log.Println(err.Error())
@@ -402,6 +449,9 @@ func (db *Db) Query1ToMap(q string) map[string]string {
 // Return 1 result (the query should return 1 in the first place)
 func (db *Db) Query1(q string) *ogdl.Node {
 
+	if db.Db == nil {
+		return nil
+	}
 	rows, err := db.Db.Query(q)
 	if err != nil {
 		log.Println(err.Error())

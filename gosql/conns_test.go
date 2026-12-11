@@ -6,16 +6,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"os"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/rveen/ogdl/v2"
 )
 
 // fakeDriver is a minimal database/sql driver. A query returns one row with
 // the columns db (the DSN of the connection) and arg (the first argument, or
-// ""). Exec records the statement and its arguments.
+// ""); a query containing EMPTY returns no rows, one containing DUP names
+// both columns db. Exec records the statement and its arguments.
 type fakeDriver struct{}
 
 type fakeConn struct{ dsn string }
@@ -26,6 +30,7 @@ type fakeStmt struct {
 }
 
 type fakeRows struct {
+	cols []string
 	vals []driver.Value
 	done bool
 }
@@ -64,10 +69,17 @@ func (s *fakeStmt) Query(a []driver.Value) (driver.Rows, error) {
 	if len(a) > 0 {
 		arg = a[0]
 	}
-	return &fakeRows{vals: []driver.Value{s.c.dsn, arg}}, nil
+	r := &fakeRows{cols: []string{"db", "arg"}, vals: []driver.Value{s.c.dsn, arg}}
+	if strings.Contains(s.q, "EMPTY") {
+		r.done = true
+	}
+	if strings.Contains(s.q, "DUP") {
+		r.cols = []string{"db", "db"}
+	}
+	return r, nil
 }
 
-func (r *fakeRows) Columns() []string { return []string{"db", "arg"} }
+func (r *fakeRows) Columns() []string { return r.cols }
 func (r *fakeRows) Close() error      { return nil }
 func (r *fakeRows) Next(dest []driver.Value) error {
 	if r.done {
@@ -110,8 +122,6 @@ sql
     driver gosqlfake
     dsn "dsn-one"
     write
-      T1
-      'Table 2'
   two
     driver gosqlfake
     dsn "dsn-two"
@@ -127,10 +137,10 @@ func TestConfigure(t *testing.T) {
 	if len(c.conns) != 2 {
 		t.Fatalf("got %d connections, want 2 (broken has no dsn)", len(c.conns))
 	}
-	if w := c.conns["one"].write; !w["T1"] || !w["Table 2"] || len(w) != 2 {
-		t.Errorf("write list of one = %v", w)
+	if !c.conns["one"].write {
+		t.Errorf("one should be writable")
 	}
-	if len(c.conns["two"].write) != 0 {
+	if c.conns["two"].write {
 		t.Errorf("two should not be writable")
 	}
 
@@ -160,7 +170,7 @@ func TestConfigure(t *testing.T) {
 
 func TestQueries(t *testing.T) {
 	c := NewConns(nil)
-	c.Add("one", "gosqlfake", "dsn-one")
+	c.Add("one", "gosqlfake", "dsn-one", false)
 
 	r := c.Query2("one", "select ?", "x'y")
 	if got := r.Node("rows").Out[0].Node("arg").String(); got != "x'y" {
@@ -188,8 +198,8 @@ func TestQueries(t *testing.T) {
 // result must come from the connection the call named. Run with -race.
 func TestConcurrent(t *testing.T) {
 	c := NewConns(nil)
-	c.Add("one", "gosqlfake", "dsn-one")
-	c.Add("two", "gosqlfake", "dsn-two")
+	c.Add("one", "gosqlfake", "dsn-one", false)
+	c.Add("two", "gosqlfake", "dsn-two", false)
 
 	var wg sync.WaitGroup
 	errs := make(chan error, 400)
@@ -217,70 +227,121 @@ func TestConcurrent(t *testing.T) {
 	}
 }
 
-func TestExec(t *testing.T) {
-	c := NewConns(parse(t, testConfig).Node("sql"))
-	exec := func(form string) error { return c.Exec("one", parse(t, form)) }
+// captureLog returns what f writes to the standard logger.
+func captureLog(f func()) string {
+	var b strings.Builder
+	log.SetOutput(&b)
+	defer log.SetOutput(os.Stderr)
+	f()
+	return b.String()
+}
 
-	// insert: values are placeholders, a quote is kept as it is
-	if err := exec("f insert\ntb T1\nobj\n  Code C-1\n  'Footprint Ref' \"O'Brien\"\n"); err != nil {
-		t.Fatal(err)
-	}
-	e := lastExec(t)
-	if e.q != `INSERT INTO "T1" ("Code", "Footprint Ref") VALUES (?, ?)` ||
-		fmt.Sprint(e.args) != "[C-1 O'Brien]" || e.dsn != "dsn-one" {
-		t.Errorf("insert: %q %v on %s", e.q, e.args, e.dsn)
-	}
-
-	// update and delete use the key column
-	if err := exec("f update\ntb T1\nobj\n  Reference R\n  Comment C\nwk Code\nwv C-1\n"); err != nil {
-		t.Fatal(err)
-	}
-	if e := lastExec(t); e.q != `UPDATE "T1" SET "Reference" = ?, "Comment" = ? WHERE "Code" = ?` ||
-		fmt.Sprint(e.args) != "[R C C-1]" {
-		t.Errorf("update: %q %v", e.q, e.args)
-	}
-	if err := exec("f delete\ntb T1\nwk n\nwv 5\n"); err != nil {
-		t.Fatal(err)
-	}
-	if e := lastExec(t); e.q != `DELETE FROM "T1" WHERE "n" = ?` || fmt.Sprint(e.args) != "[5]" {
-		t.Errorf("delete: %q %v", e.q, e.args)
-	}
-
-	// rejected: nothing reaches the database
-	n := execCount()
-	bad := map[string]string{
-		"table not in write list": "f delete\ntb Other\nwk n\nwv 5\n",
-		"read-only connection":    "",
-		"bad column":              "f insert\ntb T1\nobj\n  'a`b' x\n",
-		"free where clause":       "f delete\ntb T1\nwhere 1=1\n",
-		"bad key column":          "f update\ntb T1\nobj\n  a x\nwk 'n=1 or 1'\nwv 1\n",
-		"no columns":              "f insert\ntb T1\n",
-		"unknown operation":       "f drop\ntb T1\n",
-	}
-	for what, form := range bad {
-		var err error
-		if what == "read-only connection" {
-			err = c.Exec("two", parse(t, "f delete\ntb T1\nwk n\nwv 5\n"))
-		} else {
-			err = exec(form)
+// Columns are given also when there are no rows.
+func TestColumnsWithoutRows(t *testing.T) {
+	c := NewConns(nil)
+	c.Add("one", "gosqlfake", "dsn-one", false)
+	for name, r := range map[string]*ogdl.Node{
+		"Query":  c.Query("one", "select EMPTY"),
+		"Query2": c.Query2("one", "select EMPTY"),
+	} {
+		if r == nil {
+			t.Fatalf("%s: nil", name)
 		}
-		if err == nil {
-			t.Errorf("%s: accepted", what)
+		if n := len(r.Node("columns").Out); n != 2 {
+			t.Errorf("%s: %d columns, want 2", name, n)
+		}
+		if n := len(r.Node("rows").Out); n != 0 {
+			t.Errorf("%s: %d rows, want 0", name, n)
 		}
 	}
-	if err := c.Exec("one", nil); err == nil {
-		t.Error("nil data: accepted")
-	}
-	if execCount() != n {
-		t.Errorf("%d rejected statements reached the database", execCount()-n)
+	if c.Query1("one", "select EMPTY") != nil {
+		t.Error("Query1 without rows should give nil")
 	}
 }
 
-func TestQuoter(t *testing.T) {
-	if q := quoter("mysql")("Footprint Ref"); q != "`Footprint Ref`" {
-		t.Errorf("mysql: %s", q)
+// A column name that occurs twice is logged by Query2 and Query1.
+func TestDuplicateColumns(t *testing.T) {
+	c := NewConns(nil)
+	c.Add("one", "gosqlfake", "dsn-one", false)
+	for _, f := range []func(){
+		func() { c.Query2("one", "select DUP") },
+		func() { c.Query1("one", "select DUP") },
+	} {
+		if out := captureLog(f); !strings.Contains(out, `column "db" occurs more than once`) {
+			t.Errorf("not logged: %q", out)
+		}
 	}
-	if q := quoter("firebirdsql")("ITEM"); q != `"ITEM"` {
-		t.Errorf("firebirdsql: %s", q)
+	if out := captureLog(func() { c.Query2("one", "select") }); out != "" {
+		t.Errorf("logged without duplicates: %q", out)
+	}
+}
+
+// maxopen, maxidle and lifetime size the pool; a change is applied to an open
+// pool that is kept.
+func TestPoolConfig(t *testing.T) {
+	cfg := "sql\n  one\n    driver gosqlfake\n    dsn d\n    maxopen 3\n    maxidle 1\n    lifetime 1m\n  two\n    driver gosqlfake\n    dsn d2\n    maxopen x\n"
+	c := NewConns(parse(t, cfg).Node("sql"))
+	if p := c.conns["one"].pool; p != (poolSize{3, 1, time.Minute}) {
+		t.Errorf("one: %+v", p)
+	}
+	if p := c.conns["two"].pool; p != defaultPool {
+		t.Errorf("two (bad maxopen): %+v, want the default", p)
+	}
+	c.Query1("one", "select")
+	db := c.conns["one"].db
+	if n := db.Stats().MaxOpenConnections; n != 3 {
+		t.Errorf("open pool: max %d, want 3", n)
+	}
+	c.Configure(parse(t, strings.Replace(cfg, "maxopen 3", "maxopen 5", 1)).Node("sql"))
+	if c.conns["one"].db != db || db.Stats().MaxOpenConnections != 5 {
+		t.Errorf("reconfigured pool: kept %v, max %d, want 5", c.conns["one"].db == db, db.Stats().MaxOpenConnections)
+	}
+}
+
+func TestExec(t *testing.T) {
+	c := NewConns(parse(t, testConfig).Node("sql"))
+
+	// The statement as the template wrote it, the values as arguments; a node
+	// argument is its string value, a quote is kept as it is.
+	q := "update PartNotes set note = ? where code = ?"
+	out := captureLog(func() {
+		if err := c.Exec("one", q, "O'Brien's secret", ogdl.FromString("C-1")); err != nil {
+			t.Fatal(err)
+		}
+	})
+	e := lastExec(t)
+	if e.q != q || fmt.Sprint(e.args) != "[O'Brien's secret C-1]" || e.dsn != "dsn-one" {
+		t.Errorf("Exec: %q %v on %s", e.q, e.args, e.dsn)
+	}
+	// The log has the statement, not the values.
+	if !strings.Contains(out, q) || strings.Contains(out, "secret") {
+		t.Errorf("log: %q", out)
+	}
+
+	// Refused: nothing reaches the database.
+	n := execCount()
+	if err := c.Exec("two", "delete from T"); !errors.Is(err, ErrNotWritable) {
+		t.Errorf("read-only connection: %v", err)
+	}
+	if c.Exec("nope", "delete from T") == nil {
+		t.Error("unknown connection: accepted")
+	}
+	if c.Exec("one", "  ") == nil {
+		t.Error("empty statement: accepted")
+	}
+	if execCount() != n {
+		t.Errorf("%d refused statements reached the database", execCount()-n)
+	}
+}
+
+// The table list under write of earlier versions makes the connection
+// writable, with a log line saying the tables are not checked.
+func TestWriteTableList(t *testing.T) {
+	var c *Conns
+	out := captureLog(func() {
+		c = NewConns(parse(t, "sql\n  one\n    driver gosqlfake\n    dsn d\n    write\n      T1\n").Node("sql"))
+	})
+	if !c.conns["one"].write || !strings.Contains(out, "write takes no tables") {
+		t.Errorf("write %v, log %q", c.conns["one"].write, out)
 	}
 }
