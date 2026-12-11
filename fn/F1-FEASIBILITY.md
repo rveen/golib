@@ -7,27 +7,20 @@ of refs? F1 is github.com/trukeio/F1, and it may be changed for this.
 
 ## Verdict
 
-**Feasible, at moderate cost, through F1's native HTTP API.** F1's model is
-close to Git's (refs, commits, trees, path history), which is the model `fn`'s
-repository layer already serves; the work is mostly a third implementation
-of the internal `vcs` interface (`revision`, `kind`, `file`, `dir`, `log`),
-plus configuration and a few small additions to F1's API.
+**Feasible, through a thin read-only Go API in F1 over the repository
+directory: no HTTP, isolated from F1's internals, and enforcing F1's access
+rules.** It keeps the style of the SVN and Git backends (local, on disk, no
+server URL, no token), and F1's model (refs, commits, trees, path history) is
+close to Git's, which `fn`'s repository layer already serves.
 
-Two things differ from SVN and Git in kind, not in degree, and need decisions
-first:
+One precondition decides how much of F1's access control carries over:
+**gserver's users and groups must be F1's principals** (`user:<name>`,
+`group:<name>`). If they are, F1's rules apply exactly per user. If not, all
+gserver users read as one fixed principal, as with SVN and Git today.
 
-1. **F1 is a server, not a directory.** `fn` reads SVN and Git repositories
-   on the local disk with command-line tools. An F1 namespace is read through
-   `f1d`, over HTTP, with a token. `fn` needs a server URL and a credential,
-   and it gains a network dependency.
-2. **F1 is made for large files.** `fn` reads every file into memory, with a
-   100 MB limit. For F1 namespaces of CAD data and media that limit will be
-   hit; serving them well needs the streaming path `fn` does not have today.
-
-Estimate: about 1.5 to 2.5 weeks of work for a complete first version (fn
-backend, small F1 API additions, gserver configuration and streaming, tests).
-A read-only first step without streaming and without per-entry commit
-information is about a week.
+Estimate: about 1 to 1.5 weeks in F1 (read-only mode, the package, tests
+while the server writes and collects garbage) and about a week in golib and
+gserver.
 
 ## Why it is worth doing
 
@@ -41,118 +34,194 @@ information is about a week.
   content *as site pages*: Markdown through templates, `.ogdl` data, document
   sections addressed by URL. Both have a place.
 
-## How fn would read an F1 namespace
+## Why a namespace is not read like an SVN or Git directory today
+
+An F1 namespace is a directory (`<data_dir>/repos/<ns>/`: `f1repo.toml`,
+`refs`, `refs.log`, `locks`, `packs/`, `cache.db`), as an SVN or a bare Git
+repository is. What F1 lacks is a reader for it that works next to the
+running server:
+
+- SVN has `svnlook`, Git has `git cat-file`, `ls-tree` and `log`; both read
+  the repository directly while the server runs. `fn` uses them.
+- F1's content is CBOR objects in zstd packs, chunked, with a SQLite index.
+  Only `f1d` reads it: the code is in F1's `internal/` packages, which other
+  modules cannot import; the server holds an exclusive `flock` on the
+  repository; offline commands refuse to run while it does; and GC can delete
+  packs under a reader.
+
+The design below closes that gap in F1.
+
+## Design: `pkg/f1local`
+
+A public package in F1, the only part of F1 that golib imports. A sketch:
+
+```go
+repo, err := f1local.Open(dataDir, "design")   // read-only; checks format and cache versions
+defer repo.Close()
+
+view := repo.As("user:rolf", []string{"group:eng"}) // every call is checked against F1's ACLs
+
+commit, err := view.Resolve(ctx, "main")        // ref (short or full), tag, commit hash
+info, err := view.Stat(ctx, commit, "docs/a.md") // files and directories: kind, size, content type
+rc, info, err := view.Open(ctx, commit, path)   // a stream (io.ReadSeekCloser)
+items, err := view.List(ctx, commit, "docs", f1local.WithLastCommit)
+log, err := view.Log(ctx, commit, path, skip, limit) // with changed paths per commit
+refs, err := view.Refs(ctx)                     // with the tip commit of each
+locks, err := view.Locks(ctx)
+```
+
+- **Isolation.** The types are `pkg/f1client`'s (`FileInfo`, `ListItem`,
+  `Commit`, `Ref`, `Lock`), plus what this use needs (last commit per entry,
+  changed paths). The local package and the HTTP client then share one
+  contract: `fn` can take either behind one interface, so F1 on another host
+  is a small step later, not a second design.
+- **Access rules.** `As` evaluates every call with the same policy code as
+  `f1d` (`internal/policy`), against `server.db` opened read-only: the
+  longest applying path prefix decides, the principal's and its groups'
+  entries combined. A path the principal may not read answers as not found.
+- **Errors.** Not found matches `fs.ErrNotExist`, as `fn`'s own errors do.
+- **Streaming.** `Open` streams, so the size of a file does not matter. This
+  removes the 100 MB in-memory limit for F1 content, where it would bite
+  first (F1 is made for large binaries).
+
+## Changes in F1
+
+1. **A read-only open that coexists with `f1d`.** Most of the needed safety
+   exists: an object is in a sealed pack before any ref points to it, and
+   `refs.log` is written before `refs`; that is what makes F1's online
+   copies safe (`doc/plan.md`, "Write ordering"). Still needed:
+   - no exclusive repository lock for a read-only open;
+   - a retry, with refs read again, when GC has removed a pack between
+     listing and reading it (an open pack file stays readable on Unix);
+   - history walks (path log, last commit per entry) that do not write the
+     path filters they compute back into `cache.db` (ADR-0015 persists
+     them); kept in memory instead, per open repository.
+2. **`cache.db` only when it matches.** Use the cache read-only when its
+   schema version is the one the package knows; otherwise build the object
+   index from the pack footers (slower on first open, kept in memory). A
+   gserver binary built against an older F1 then still works with a newer
+   cache, and refuses cleanly only a newer *format* (`format` in
+   `f1repo.toml`), which changes rarely.
+3. **`pkg/f1local` itself:** a thin layer over `internal/repo` and
+   `internal/policy`, with the types above.
+4. **Additions both routes want:** last commit per entry in a listing,
+   changed paths per log entry, and abbreviated commit hashes (a unique
+   prefix of 8 or more hex digits). The HTTP API can expose the same later
+   (`?last=1`, `?paths=1`), which also saves `f1web` one request per entry.
+
+## Changes in golib and gserver
+
+- **An `f1` backend in `fn`** implementing the internal `vcs` interface
+  (`revision`, `kind`, `file`, `dir`, `log`) on `f1local`, about the size of
+  the Git backend (400–500 lines plus tests). The shared navigation
+  (`vcsNavigate`, index choice, documents, sections, data, `@` handling,
+  `@refs`, a directory resolving to its index) is reused unchanged. The Git
+  revision syntax carries over, including branch names with `/`.
+- **Detection by marker files,** as for SVN and Git: a directory holding
+  `f1repo.toml`, `refs` and `packs/` is an F1 namespace. The site reaches it
+  through a symbolic link into F1's data directory, or by placing the site
+  there. The data directory (for `server.db`) is the namespace's
+  grandparent.
+- **The requesting user.** `Get` does not know who asks. `fn` needs one
+  public addition to carry it, for example `Principal string` and
+  `Groups []string` on `FNode`, which gserver sets from the session. Without
+  them, a configured default principal is used.
+- **Open repositories are kept,** one per namespace directory, as the Git
+  backend keeps its listing cache: opening reads refs and the index.
+- **Streaming in `fn` and gserver.** A streaming read in `fn` (the `Open`
+  deferred in REVIEW.md), used by gserver's static handler with
+  `http.ServeContent`, gives F1 files `Range` requests and caching. It helps
+  large files in SVN and Git repositories as well.
+- **Flat (S3-style) namespaces** are refused: their keys are opaque, may
+  contain `.` components, and `a` and `a/b` may both exist, none of which
+  fits path navigation. Tree namespaces (the `svn` and `git` presets) are
+  served.
+
+## Access rules and identities
+
+`As(principal, groups)` is authorization, not authentication: gserver vouches
+for who the user is. That is sound because gserver is trusted and runs on
+the same host, with read access to F1's files; anyone with that access could
+read the packs anyway.
+
+The rules mean something only if the names match:
+
+- F1 names principals `user:<name>` and `group:<name>`, the same as G1
+  (ADR-0005).
+- For OIDC users F1 keeps **no group directory**: groups come from each
+  request's token. The package cannot look them up; the caller supplies
+  them. F1's local users have stored groups, which the package can read.
+- gserver authenticates with htaccess, SQL or LDAP, not OIDC. It can map its
+  user name to `user:<name>` directly. Groups need a source: the LDAP or
+  Active Directory groups gserver already checks, read at login, or F1's
+  stored groups for its local users.
+
+So there are three possible settings, from strongest to simplest:
+
+1. gserver and F1 share the directory (same user names, groups read at
+   gserver login): F1's rules apply per user, exactly.
+2. Users map by name, groups do not: rules written for users apply, rules
+   written for groups do not.
+3. One fixed principal for gserver (for example `user:gserver`, scoped by
+   F1 ACLs to the mounted namespaces): gserver's own path rules decide what
+   each user sees, as for SVN and Git today.
+
+## Operational requirements
+
+- **Same host.** `fn` reads the files; gserver and `f1d` run on one
+  machine (the same constraint as SVN and Git today).
+- **File access.** `cache.db` and `server.db` are SQLite databases in WAL
+  mode. A reader in another process needs write access to their
+  shared-memory file (`-shm`), so gserver runs as the same OS user as `f1d`
+  or in a shared group with group-writable files. Without that, the package
+  can still read packs and refs (change 2 above), but not `server.db`, so
+  access rules would fall back to setting 3.
+- **Versions.** A gserver build carries an F1 reader version. A newer
+  repository format is refused with a clear message; a newer cache schema
+  falls back to the packs.
+
+## Other routes considered
 
 | Route | Assessment |
 |---|---|
-| **Native HTTP API** with `pkg/f1client` | **Recommended.** Public, documented, what `f1web` uses. Standard library only (no new dependency tree for golib). Covers refs, files (streamed, with `Range` and `ETag`), listings (paged, with a `/` delimiter), path history and locks. Enforces F1's ACLs. |
-| Read the namespace directory on disk | Not viable. The code is in F1's `internal/` packages, not importable. The format (CBOR objects, FastCDC chunks, zstd packs, a SQLite index) would have to be reimplemented. The server holds an exclusive `flock` on the repository, and GC can delete packs under a reader. |
-| A public read-only package in F1 (since F1 may change) | Possible (F1 is pure Go: modernc SQLite, klauspost zstd), but it means opening a repository while `f1d` has it open: F1 would need a shared-read mode for its lock, `cache.db` and GC holds. It ties golib to F1's storage internals and bypasses F1's ACLs. Not worth it while the API serves. |
-| A command-line tool, as `svnlook` | `f1d` has no read commands, and its offline commands refuse to run while the server holds the repository. Adding `f1 cat/ls/log` would only wrap the API in a process per call. |
-| SVN or Git protocol | SVN access was evaluated and dropped (F1 ADR-0017). F1 serves Git over smart HTTP, but `fn`'s Git backend needs a local bare repository (`git cat-file`, `ls-tree`). |
+| **Native HTTP API** with `pkg/f1client` | The answer when gserver and F1 are on different hosts: public, already used by `f1web`, enforces ACLs, streams. Needs a server URL, a token per F1 server, timeouts and caching, and adds a network dependency to page rendering. With shared types it is a second implementation of the same interface, not a second design. |
+| Read the namespace directory from golib | Not viable: F1's format would have to be reimplemented outside F1, and would break with every internal change. |
+| A command-line reader, as `svnlook` | Possible on top of the same read-only mode, with JSON output. Avoids F1's dependencies in gserver's binary, at the cost of one process per call and a JSON contract to keep. The Go package is simpler and faster. |
+| SVN or Git protocol | SVN access was evaluated and dropped (F1 ADR-0017). F1 serves Git over smart HTTP, but `fn`'s Git backend needs a local bare repository. |
 
-## Mapping fn's repository layer onto F1
-
-`fn` resolves a path inside a repository through five operations (`vcs.go`).
-Each against the F1 API:
-
-| fn operation | F1 API | Fit |
-|---|---|---|
-| `revision`: the part after `@` | Refs follow Git rules (`heads/main`, `tags/v1`); the API takes short names and full commit hashes (64 hex digits, BLAKE3). `Refs()` lists them. | Good. The Git backend's syntax carries over as is, including branch names with `/` (longest existing ref). Resolve once to a commit hash and use it for every later call, as for Git. **Gap:** abbreviated hashes are not accepted. |
-| `kind`: file, directory or nothing | `Stat` (HEAD on the file) answers for files, with `F1-Kind`; on a directory it fails, so a directory takes a second call (a listing of `path/` with limit 1). | Workable; two requests per directory segment. **Small F1 addition:** a `kind` answer for directories in the same call. |
-| `file`: the content | `Get`: a stream, with size, content type and `ETag`. | Good. Size is known before reading, so the 100 MB limit check is free. |
-| `dir`: listing, and the index | `List` with delimiter `/`, paged (`Next`), entries with kind and size. | Good; pages must be followed. **Gap:** no last commit per entry; `f1web` makes one `Log(path, 1)` call per entry, in parallel, under a time limit. `fn` can do the same (as its Git backend bounds its own walk), but one server call is better. |
-| `log`: history of a path | `Log`/`LogPage` with a path: hash, author, committer, time, message; served from the commit graph with path filters (F1 ADR-0015). | Partial. **Gaps:** commits carry no changed paths (gserver's log pages take the shape of `svn log -v`), and a path's history does not follow renames, so `urlRel` per entry cannot be computed. |
-| `@refs` (Git only today) | `Refs()`; date and subject of each tip need one `Log(ref, 1)` each. | Good. |
-
-Things F1 has that SVN and Git listings could show, at no cost: locks (who
-holds a file and since when), content types stored at upload.
-
-## F1 changes worth making
-
-Ranked by value. All are additive to the native API.
-
-1. **Last commit per entry in a listing** (`GET /tree/{ref}/{prefix}?last=1`).
-   The server has the commit graph and the path filters; one request instead
-   of one per entry, for `fn` and for `f1web` alike.
-2. **Changed paths in log entries** (`?paths=1`): path and action (added,
-   modified, deleted, renamed from). Gives gserver's log pages their full
-   shape, and lets a client follow a file through renames.
-3. **Kind of any path in one call**: HEAD on a directory answering
-   `F1-Kind: dir` instead of an error.
-4. **Abbreviated commit hashes** in ref resolution (unique prefix of 8 or
-   more hex digits), as in Git, so URLs with a revision stay readable.
-5. Optional: **acting for a user.** gserver authenticates its own users. With
-   one service token, F1's ACLs apply to the token, and gserver's path ACLs
-   decide what each user sees. If F1's per-path ACLs should apply per gserver
-   user, F1 needs a trusted way for a service to act for a named principal
-   (a token permission plus a header). Only needed if the two sets of users
-   and ACLs should stay separate.
-
-Not needed: SVN-style global revision numbers. `fn` handles revisions as
-names, and Git's commit hashes already work in it.
-
-## Changes on the golib and gserver side
-
-- **An `f1` backend in `fn`** implementing `vcs`, about 400–500 lines plus
-  tests. The shared navigation (`vcsNavigate`, index choice, documents,
-  sections, data, `@` handling, the "directory resolves to its index" shape)
-  is reused unchanged.
-- **Addressing and credentials.** `fn` finds SVN and Git repositories by
-  their marker files. For F1, a directory in the site containing a small
-  mount file (say `f1.ogdl`: server URL and namespace) would mark a mount
-  point the same way, and would work whether F1 runs on the same host or
-  not. The token must not live in the site tree: gserver's configuration
-  holds it per server URL, and hands `fn` a lookup function. That is one
-  exported addition to `fn` (for example a package-level
-  `F1Credentials func(url string) string`).
-- **Remote access.** Per-request timeouts, as for the repository commands
-  (`gitTimeout`, `svnTimeout`), a shared `http.Client`, and the caching
-  already used for Git listings (results for a commit hash never change).
-  Errors from F1 mapped onto `fn`'s not-found error, so gserver answers 404.
-- **Large files.** The 100 MB in-memory limit is the first thing F1
-  namespaces will hit. A streaming read (the `Open` API deferred in
-  REVIEW.md) and its use in gserver's static handler turn F1's `Range` and
-  `ETag` support into resumable, cacheable downloads. Without it, large
-  files in F1 namespaces cannot be served by gserver.
-- **Flat (S3-style) namespaces.** Keys are opaque, may contain `.`
-  components, and `a` and `a/b` may both exist; none of that fits path
-  navigation. Serve `layout = tree` namespaces only (the `svn` and `git`
-  presets), and refuse flat ones with a clear error.
+Cost of the Go package for gserver's binary: F1's storage dependencies are
+pure Go (modernc SQLite, klauspost zstd, CBOR, BLAKE3), so no cgo; the
+binary grows by the size of SQLite mainly.
 
 ## Risks
 
-- **A network dependency in page rendering.** A slow or unreachable F1
-  server slows or fails gserver pages under the mount. Timeouts bound it;
-  caching by commit hash softens it for repeated reads.
-- **Two access-control systems.** With a service token, anyone gserver lets
-  in sees what the token may read. Acceptable when the token is scoped to
-  the namespaces mounted (F1 ACLs on a dedicated principal), but it must be
-  a deliberate choice (see F1 change 5).
-- **Latency per path segment.** Each segment inside a namespace costs one
-  or two HTTP requests to resolve. Fine on one host or a LAN; noticeable
-  over a WAN for deep paths. One API call that resolves a full path (kind of
-  every component) would remove it, if it matters.
-- **API stability.** golib would depend on `pkg/f1client`'s types and the
-  `/api/v1` routes; both are F1's own public contract, versioned in the path.
+- **A new guarantee in F1.** Lock-free readers must stay safe as F1
+  evolves (GC, pack rewriting, cache rebuilds). Tests that read while the
+  server writes and collects garbage are part of the work, not an extra.
+- **Identity drift.** If gserver's and F1's user or group names diverge,
+  access rules silently mean something else. Setting 1 needs the shared
+  directory to stay the source of both.
+- **Coupled upgrades on format changes.** Rare, and refused cleanly, but
+  a format change in F1 requires rebuilding gserver.
 
 ## Suggested phases
 
-1. **Read-only browsing, no F1 changes** (about a week): the `fn` backend on
-   the current API, mount file and credentials, files below 100 MB,
-   listings without commit information, logs without changed paths, `@refs`.
-   Tests against an `httptest` server that answers like `f1d`, plus one
-   integration test that starts `bin/f1d` when it is installed.
-2. **F1 API additions 1–4** (2–4 days in F1), then commit information in
-   listings and complete logs in `fn`.
-3. **Streaming** in `fn` and in gserver's static handler (2–3 days), which
-   also benefits large files in SVN and Git repositories.
-4. Only if needed: acting for a user (F1 change 5), and one-call path
-   resolution.
+1. **F1:** read-only open, `cache.db` fallback, `pkg/f1local` with ACLs, the
+   last-commit and changed-path additions, concurrency tests (1 to 1.5
+   weeks).
+2. **fn:** the `f1` backend, detection, the principal on `FNode`, kept
+   repositories, tests against a namespace created by `f1d` in a temporary
+   data directory (about a week, with step 3).
+3. **gserver:** setting the principal and groups from the session, and
+   streaming in the static handler.
+4. Later, only if needed: the HTTP implementation of the same interface, for
+   F1 on another host.
 
 ## Decisions needed
 
-1. How a mount is declared: a mount file in the site tree (recommended), or
-   mounts listed in gserver's configuration.
-2. One service token per F1 server, or F1 acting for each gserver user.
-3. Whether streaming of large files is part of the first version.
+1. Identity setting: shared directory (1), users only (2), or one fixed
+   principal (3).
+2. Whether gserver runs as the same OS user (or group) as `f1d`, which
+   setting 1 and 2 require.
+3. Whether streaming is part of the first version (recommended: F1 is made
+   for large files).
