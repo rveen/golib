@@ -53,7 +53,7 @@ Markdown string
 | `!ol`    | Ordered list |
 | `!li`    | List item (children: blocks); a list may also hold `!start N` (ordered) and `!loose` |
 | `!tb`    | Table |
-| `!var`   | Variable substitution |
+| `!var`   | Variable substitution (disabled: no longer produced or rendered) |
 | `!g`     | Embedded OGDL data block |
 | `!math`  | Display math block (`$$` … `$$` lines; child: the TeX) |
 
@@ -66,7 +66,7 @@ Standard (CommonMark) for headers, `---`/`***`/`___` rules, paragraphs, emphasis
 - Task list items: `[ ]` ☐, `[x]` ☒ (no), `[/]` ☑ (yes)
 - Definitions: a paragraph starting with `:` in the first column
 - Tables: `|` rows, `|---|` separator, `||` for column-header variant
-- Commands on their own line, starting a block: `.csv [hrow|hcol|hboth]`, `.var EXPR`, `.bp`
+- Commands on their own line, starting a block: `.csv [hrow|hcol|hboth]`, `.bp` (`.var EXPR` is disabled: it evaluated EXPR with the request's whole template context, and is now plain text)
 - Inline OGDL data blocks delimited by `{` / `}`
 - Math, as Pandoc's `tex_math_dollars`: `$…$` inline (no space after the opening `$` or before the closing one, no digit right after it: `$20 and $30` is text), `$$…$$` display; `\$` is a literal dollar. Emphasis, links and escapes are not looked for inside. Rendered as TeX for a script in the page (Temml, MathJax): `<span class="math inline">\(…\)</span>`, `<span class="math display">\[…\]</span>`, HTML-escaped. A line starting with `$$` whose formula ends with `$$` at the end of a line is a `!math` block, read like a fence (its lines are not Markdown) and rendered `<div class="math display">\[…\]</div>`; closed with text after it, the formula is part of the paragraph; unclosed, it is text
 - Table cells are not split at a `|` inside `$…$` or at `\|` (a literal `|`)

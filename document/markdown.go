@@ -87,14 +87,19 @@ func command(p *parser.Parser) {
 		return
 	}
 
-	if strings.HasPrefix(s, ".var ") {
-		v := strings.TrimSpace(s[4:])
-		p.Emit("!var")
-		p.Inc()
-		p.Emit(v)
-		p.Dec()
-		return
-	}
+	// .var EXPR evaluated EXPR with the whole template context of the
+	// request, also for Markdown that is not a template (files in
+	// repositories), so a document's author could call any context function
+	// ($sql among them). Disabled: a .var line is now plain text.
+	//
+	// if strings.HasPrefix(s, ".var ") {
+	// 	v := strings.TrimSpace(s[4:])
+	// 	p.Emit("!var")
+	// 	p.Inc()
+	// 	p.Emit(v)
+	// 	p.Dec()
+	// 	return
+	// }
 
 	if s == ".bp" || s == ".page" {
 		p.Emit("<div class='pagebreak'></div>")
