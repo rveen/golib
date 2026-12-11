@@ -1,7 +1,6 @@
 package fn
 
 import (
-	"errors"
 	"path/filepath"
 	"strings"
 	"unicode"
@@ -12,8 +11,21 @@ import (
 // It receives an FNode where only the root of the file system is set.
 func (fn *FNode) get(path string, raw, noRead bool) error {
 
+	fn.raw, fn.noRead = raw, noRead
+
 	// Split the path into its parts or elements
 	fn.parts = parts(path)
+
+	// Every segment is checked here, before navigation starts, not as it is
+	// reached: the walk below hands the rest of the path over to a Git or SVN
+	// repository, a _name_end wildcard or a '~', and none of those looked at
+	// what they were given. repo.git/.conf/config.ogdl was served while the
+	// same path on disk was refused. A hidden entry answers as absent.
+	for _, part := range fn.parts {
+		if part[0] == '.' {
+			return notFound(". not allowed in paths")
+		}
+	}
 
 	// fn.Root should be a directory. Load the dir info into fn.
 	fn.Path = fn.Root
@@ -24,10 +36,6 @@ func (fn *FNode) get(path string, raw, noRead bool) error {
 	for fn.n = 0; fn.n < len(fn.parts); fn.n++ {
 
 		part := fn.parts[fn.n]
-
-		if len(part) >= 1 && part[0] == '.' {
-			return errors.New(". not allowed in paths")
-		}
 
 		if part == "~" {
 			if err := fn.dir(); err != nil {
@@ -41,7 +49,7 @@ func (fn *FNode) get(path string, raw, noRead bool) error {
 				}
 			}
 			if !found {
-				return errors.New("404")
+				return notFound("404")
 			}
 			if fn.Params == nil {
 				fn.Params = make(map[string]string)
@@ -83,7 +91,7 @@ func (fn *FNode) get(path string, raw, noRead bool) error {
 			// Blobs cannot be further navigated into, only data and document files,
 			// which are detected by fn.info()
 			if fn.n+1 < len(fn.parts) {
-				return errors.New("404 (extra path after file)")
+				return notFound("404 (extra path after file)")
 			}
 
 		case "document":
@@ -152,13 +160,13 @@ func (fn *FNode) get(path string, raw, noRead bool) error {
 				// Only document and data indexes absorb a further segment,
 				// which is exactly what the cases above this one do with it.
 				if namesAFile(part) {
-					return errors.New("404 (no such path: " + part + ")")
+					return notFound("404 (no such path: " + part + ")")
 				}
 				indexPath := fn.Path
 				if !fn.index() || (fn.Type != "document" && fn.Type != "data") {
 					fn.Path = indexPath
 					fn.Type = ""
-					return errors.New("404 (no such path: " + part + ")")
+					return notFound("404 (no such path: " + part + ")")
 				}
 				// The unmatched segment and those after it address a part
 				// of the index document (or data), as for any document.
@@ -176,7 +184,7 @@ func (fn *FNode) get(path string, raw, noRead bool) error {
 
 	case "file":
 		if fn.n != len(fn.parts) {
-			return errors.New("404 (extra path after file)")
+			return notFound("404 (extra path after file)")
 		}
 		if noRead {
 			return nil
@@ -196,7 +204,7 @@ func (fn *FNode) get(path string, raw, noRead bool) error {
 		return err
 	}
 
-	return errors.New("404 (eop)")
+	return notFound("404 (eop)")
 }
 
 func (fn *FNode) processFile(raw, noRead bool) error {
@@ -242,12 +250,15 @@ func (fn *FNode) generic() string {
 			continue
 		}
 
-		if token[0] == '_' {
+		// Only a directory is a wildcard. A file such as _header.htm (a
+		// partial included by templates) used to be taken for one: every
+		// unmatched segment beside it then failed with "open .../_header.htm:
+		// not a directory", an absolute path in place of a 404.
+		if token[0] == '_' && entry.Lookup("type").String() == "dir" {
 			if fn.Params == nil {
 				fn.Params = make(map[string]string)
 			}
 
-			// Forced, not so elegant (because it could also be a file)
 			fn.Type = "dir"
 
 			if strings.HasSuffix(token, "_end") {
