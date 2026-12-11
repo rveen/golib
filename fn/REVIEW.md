@@ -47,7 +47,7 @@ Each was confirmed by running the package, not only by reading it.
 | 3 | Medium | `GetRaw` sets `Type` to `"file"` even for directories and on error, so the check `f.Type == "dir"` in `formats/nomo/plugin/plugin.go:63` is never true. | Fixed: a directory without an index stays `"dir"`; on error `Type` is left as found. |
 | 4 | Medium | Inside repositories, `GetRaw` and `GetMeta` were ignored: `GetMeta` read the whole file, which gserver's static handler then read again. | Fixed. |
 | 5 | Medium (performance, denial of service) | `svnLog` launched one `svn info` per log entry, with no limit; no svn command had a timeout. | Fixed: renames traced from the copy information `svn log -v` already gives, `--limit 1000`, 30 s timeout on every svn and git command. |
-| 6 | Low | A repository directory with `index.ogdl` comes back as `"data_dir"` with its listing replaced by the index data; gserver has no `"data_dir"` case and serves the raw bytes with an empty MIME type. Likewise `index.html` in a repository comes back as `"file_dir"`, served as raw bytes with no MIME type. | Open: part of unifying the directory shape (API change 2), which needs a decision. |
+| 6 | Low | A repository directory with `index.ogdl` comes back as `"data_dir"` with its listing replaced by the index data; gserver has no `"data_dir"` case and serves the raw bytes with an empty MIME type. Likewise `index.html` in a repository comes back as `"file_dir"`, served as raw bytes with no MIME type. | Fixed with API change 2: the node is the index file, of its own type. |
 | 7 | Low | `svnMessages` built `"file:///"+root` by hand (no escaping). | Fixed: uses `svnURL`. Did not reproduce with a space; `%` or `#` untested. |
 | 8 | Low | `svnDir` ignored an error reading the index; Git returned it. | Fixed. |
 | 9 | Low | A directory in an embedded `fs.FS` that looked like a repository was handed to `svnlook`/`git` with a path relative to the working directory. | Fixed: repositories are recognised on disk only. |
@@ -61,7 +61,7 @@ Each was confirmed by running the package, not only by reading it.
 |---|---|---|
 | High if the static handler serves a tree with repositories | `staticHandler` streamed `os.Open(file.Path)` when `Type == "file"` and `RootFs == nil`. Inside a repository `Path` is repository-relative (`/etc/passwd` for a file committed at `etc/passwd`), so it opened that path on the host. Confirmed: the old handler served the host file. | Fixed in gserver `5a3db58` (merged `9c2ca99`): streams only a file on disk under the site root. |
 | Medium | Static handler answered 500 for every error, missing files included, with the error text as the body. Repository files also failed: the full read reused the node `GetMeta` had moved into the repository. | Fixed in the same commit: 404 when `errors.Is(err, fs.ErrNotExist)`, 500 otherwise, details logged only; full read from a fresh node. Needs golib `76a1537` or later (gserver bumped in `6c494ca`). |
-| Low | `Process` has no `"data_dir"` case (#6). | Open, with #6. |
+| Low | `Process` has no `"data_dir"` case (#6). | Gone with #6: fn no longer produces `*_dir` types. `urlBase` recognises a repository directory resolved to its index (gserver branch `repo-dir-shape`). |
 | Low | Interceptors got the shared `srv.Root`: a `Get` on it from a plugin changed it for every request at once. | Fixed on gserver branch `interceptor-root-copy`: each interceptor gets its own copy. |
 
 ## Structure and performance (internal, not done)
@@ -95,14 +95,19 @@ Each was confirmed by running the package, not only by reading it.
    still names the repository: gserver's static handler relies on that to
    tell repository nodes apart. Callers sharing one root between requests
    must still copy it, since `Get` writes to the node.
-2. Open, needs a decision: one result shape for "directory with an index"
-   on disk and in repositories. Today on disk `index.md` gives a
-   `"document"` (rendered with the document template) and `readme.md` a
-   `"document"` that gserver turns into `"document_dir"`; in a repository
-   both give `"document_dir"`, and `index.html` gives `"file_dir"`. Sites
-   have `document_dir` templates (the intranet site does), so unifying
-   changes how repository pages render. Doing it would remove gserver's
-   `readme.md` special case and `isDirType`, and fix #6.
+2. Done: one result shape for "directory with an index" on disk and in
+   repositories. The node is the index file (`Path` names it, `Type` is its
+   type) with the listing in `Data`. gserver tells a readme from an index by
+   the file name: `readme.*` gets the `document_dir` template, `index.*` is
+   the page itself. Before, a repository gave `"<type>_dir"` on the
+   directory, so `index.md` got `document_dir`, and `index.html` and
+   `index.ogdl` were served as raw bytes with no MIME type.
+
+   Visible change: a repository directory with an `index.md` now renders
+   with the `document` template, as on disk, instead of `document_dir`.
+   Directories with a `README.md` keep `document_dir`. One difference
+   remains: a repository listing leaves out the index file, the disk
+   listing includes it.
 
 Not worth it now: the root/node split, typed constants, `Open`/streaming,
 `GetContext`, rewriting `get()`. Revisit only on a concrete need (large files

@@ -258,3 +258,32 @@ func TestNodeReuse(t *testing.T) {
 		t.Errorf("Get(doc) after a repository: %v, root %q", err, f.Root)
 	}
 }
+
+// A repository directory with an index has the same shape as on disk: the
+// node is the index file, of its own type, with the listing in Data. It used
+// to be typed "<type>_dir" on the directory: index.ogdl gave "data_dir" and
+// index.html "file_dir", which gserver served as raw bytes.
+func TestRepoDirectoryIndexShape(t *testing.T) {
+	repo := svnRepo(t, "a/index.ogdl", "a/x.txt", "b/index.html", "b/y.txt", "c/readme.md", "c/z.txt")
+	for _, c := range []struct{ dir, typ, path string }{
+		{"a", "data", "/a/index.ogdl"},
+		{"b", "file", "/b/index.html"},
+		{"c", "document", "/c/readme.md"},
+	} {
+		f := New(filepath.Dir(repo))
+		if err := f.Get("repo/" + c.dir); err != nil {
+			t.Fatalf("%s: %v", c.dir, err)
+		}
+		if f.Type != c.typ || f.Path != c.path || len(f.Content) == 0 {
+			t.Errorf("%s: type %q path %q, %d bytes; want %q %q", c.dir, f.Type, f.Path, len(f.Content), c.typ, c.path)
+		}
+	}
+
+	f := New(filepath.Dir(repo))
+	if err := f.Get("repo/c"); err != nil {
+		t.Fatal(err)
+	}
+	if f.Data.Node("z.txt") == nil || f.Document == nil {
+		t.Errorf("readme directory: listing %v, document %v", f.Data.Node("z.txt") != nil, f.Document != nil)
+	}
+}

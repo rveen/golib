@@ -200,13 +200,15 @@ func (fn *FNode) svnDir() error {
 	}
 
 	if index != "" {
-		// Read content of index.* or readme.*
-		path := fn.Path
-		fn.Path += "/" + index
+		// The node becomes the index, as on the plain file system: Path
+		// names the index file, Type is its type, and the listing stays in
+		// Data. The caller tells a readme (a listing with a text) from an
+		// index (the page itself) by the file name.
+		dir := fn.Path
+		fn.Path = strings.TrimSuffix(dir, "/") + "/" + index
 		fn.Type = fileType(index)
-		err := fn.svnFile()
-		fn.Path = path
-		if err != nil {
+		if err := fn.svnFile(); err != nil {
+			fn.Path, fn.Type = dir, "dir"
 			return err
 		}
 	}

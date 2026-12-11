@@ -145,8 +145,8 @@ func TestSvnDirReadmeCase(t *testing.T) {
 	if fnode.Data.Node("README.md") != nil {
 		t.Error("README.md should not be in the listing")
 	}
-	if fnode.Path != "" {
-		t.Errorf("Path = %q, want it restored", fnode.Path)
+	if fnode.Path != "/README.md" {
+		t.Errorf("Path = %q, want the readme", fnode.Path)
 	}
 
 	fnode = New(svnRepo(t, "README.md", "index.md"))
