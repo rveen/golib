@@ -34,7 +34,8 @@ import (
 //	$sql.parts.Exec("update parts set stock = ? where part = ?", R.stock, R.part)
 //
 // A connection named like a method of Conns (Close, Configure, ...) cannot be
-// reached this way: name it otherwise. Templates never open or
+// reached this way: name it otherwise. Bound to a request with WithContext
+// (gserver does it), the queries also end when the client goes away. Templates never open or
 // close connections, and the DSNs (with their passwords) live in the server
 // configuration instead of in the pages.
 //
@@ -266,13 +267,22 @@ func args(in []any) []any {
 // query runs q on the named connection, calls head once with the column
 // names (also when there are no rows) and then row for each row, with the
 // values as strings (NULL as ""). It logs and returns false on any error.
-func (c *Conns) query(name, q string, a []any, head func(cols []string), row func(vals []string) bool) bool {
+// The query ends at the timeout, or before when parent (if not nil) ends.
+func (c *Conns) query(parent context.Context, name, q string, a []any, head func(cols []string), row func(vals []string) bool) bool {
 	db, _, timeout, err := c.get(name)
 	if err != nil {
 		log.Println(err)
 		return false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	if parent == nil {
+		parent = context.Background()
+	}
+	if parent.Err() != nil {
+		// The client went away before the query: nothing to run.
+		log.Printf("gosql: query on %q not run: %v", name, context.Cause(parent))
+		return false
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
 	rows, err := db.QueryContext(ctx, q, args(a)...)
@@ -318,6 +328,7 @@ func (c *Conns) query(name, q string, a []any, head func(cols []string), row fun
 type Conn struct {
 	c    *Conns
 	name string
+	ctx  context.Context // ends the queries when it ends; nil: only the timeout
 }
 
 // Conn returns the connection name. It need not be defined: a call on an
@@ -339,16 +350,45 @@ var connsMethods = func() map[string]bool {
 // before the methods). A name that is neither a connection nor a method of
 // Conns is logged, to catch a misspelt connection.
 func (c *Conns) Member(name string) (any, bool) {
+	return c.member(name, nil, connsMethods)
+}
+
+func (c *Conns) member(name string, ctx context.Context, methods map[string]bool) (any, bool) {
 	c.mu.Lock()
 	_, ok := c.conns[name]
 	c.mu.Unlock()
 	if ok {
-		return c.Conn(name), true
+		return &Conn{c: c, name: name, ctx: ctx}, true
 	}
-	if !connsMethods[name] {
+	if !methods[name] {
 		log.Printf("gosql: unknown connection %q", name)
 	}
 	return nil, false
+}
+
+// WithContext returns the connections of c bound to ctx, a request's
+// context: their queries (Rows, Row, Value) end when ctx ends, when the
+// client goes away, and not only at the timeout. Exec is not bound: a change
+// the user sent runs to its end (or the timeout) also if the client leaves,
+// so that it is not cut between two statements.
+//
+// gserver calls it for each request on every context value that has it, so
+// that $sql in a template is bound to the request. It returns any so that a
+// server can find it through an interface of its own.
+func (c *Conns) WithContext(ctx context.Context) any {
+	return &BoundConns{c: c, ctx: ctx}
+}
+
+// BoundConns is Conns bound to a context (see WithContext). Templates use it
+// as they use Conns: $sql.parts.Rows(...).
+type BoundConns struct {
+	c   *Conns
+	ctx context.Context
+}
+
+// Member is Conns.Member, with the connection bound to the context.
+func (b *BoundConns) Member(name string) (any, bool) {
+	return b.c.member(name, b.ctx, nil)
 }
 
 // Rows runs q with the arguments a (for the placeholders in q) and returns
@@ -374,7 +414,7 @@ func (d *Conn) Rows(q string, a ...any) *ogdl.Node {
 	rr := r.Add("rows")
 	var cols []string
 	n := int64(0)
-	ok := d.c.query(d.name, q, a, func(cs []string) {
+	ok := d.c.query(d.ctx, d.name, q, a, func(cs []string) {
 		cols = cs
 		checkNames(d.name, q, cols)
 		for _, col := range cols {
@@ -401,7 +441,7 @@ func (d *Conn) Rows(q string, a ...any) *ogdl.Node {
 func (d *Conn) Row(q string, a ...any) *ogdl.Node {
 	var g *ogdl.Node
 	var cols []string
-	d.c.query(d.name, q, a, func(cs []string) {
+	d.c.query(d.ctx, d.name, q, a, func(cs []string) {
 		cols = cs
 		checkNames(d.name, q, cols)
 	}, func(vals []string) bool {
@@ -418,7 +458,7 @@ func (d *Conn) Row(q string, a ...any) *ogdl.Node {
 // ""), such as a count, or nil if there is no row or on error (logged).
 func (d *Conn) Value(q string, a ...any) any {
 	var v any
-	d.c.query(d.name, q, a, func([]string) {}, func(vals []string) bool {
+	d.c.query(d.ctx, d.name, q, a, func([]string) {}, func(vals []string) bool {
 		if len(vals) > 0 {
 			v = vals[0]
 		}

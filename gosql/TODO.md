@@ -42,10 +42,12 @@ section).
     template writes its own statement).
   - [x] `?` placeholders work only with go-mssqldb's legacy `mssql` driver
     name; the `sqlserver` name wants `@p1`. Documented in the Conns comment.
-- [ ] **No cancellation on client disconnect**: queries use
-  `context.Background()` with the timeout. Take the request context when the
-  caller has one (a template call has none today: needs a way for gserver to
-  pass it).
+- [x] **No cancellation on client disconnect**: queries used
+  `context.Background()` with the timeout. Now `Conns.WithContext(ctx)` gives
+  the connections bound to a request (BoundConns), whose queries (Rows, Row,
+  Value) end when the client goes away; gserver binds `$sql` to each request
+  (its ContextBinder). Exec is not bound: a change the user sent runs to its
+  end or the timeout.
 - [x] **Configure/Close during a query** closed the pool under it ("database
   is closed"). Configure and Add now close a replaced pool after the timeout
   and a second, when the queries that got it are over. Close (shutdown)

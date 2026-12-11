@@ -1,6 +1,7 @@
 package gosql
 
 import (
+	"context"
 	"database/sql"
 	"database/sql/driver"
 	"errors"
@@ -61,6 +62,20 @@ func (s *fakeStmt) Exec(a []driver.Value) (driver.Result, error) {
 	execMu.Unlock()
 	return driver.RowsAffected(1), nil
 }
+
+// QueryContext waits for ctx to end on a query containing SLOW.
+func (s *fakeStmt) QueryContext(ctx context.Context, a []driver.NamedValue) (driver.Rows, error) {
+	if strings.Contains(s.q, "SLOW") {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	v := make([]driver.Value, len(a))
+	for i := range a {
+		v[i] = a[i].Value
+	}
+	return s.Query(v)
+}
+
 func (s *fakeStmt) Query(a []driver.Value) (driver.Rows, error) {
 	if strings.Contains(s.q, "FAIL") {
 		return nil, errors.New("fake failure")
@@ -447,5 +462,71 @@ func TestConnTemplate(t *testing.T) {
 		if strings.TrimSpace(out) != want {
 			t.Errorf("%s\n  = %q, want %q", tpl, out, want)
 		}
+	}
+}
+
+// Bound to a context, the queries end when it ends; Exec does not.
+func TestWithContext(t *testing.T) {
+	c := NewConns(parse(t, testConfig).Node("sql"))
+	ctx, cancel := context.WithCancel(context.Background())
+	b, ok := c.WithContext(ctx).(*BoundConns)
+	if !ok {
+		t.Fatal("WithContext does not give a *BoundConns")
+	}
+	m, ok := b.Member("one")
+	if !ok {
+		t.Fatal("one is not a member of the bound connections")
+	}
+	d := m.(*Conn)
+	if r := d.Rows("select ?", "x"); r == nil || r.Node("n").Int64() != 1 {
+		t.Fatalf("Rows before the end = %v", r)
+	}
+
+	// Ended while running: the query stops at once, not at the timeout (2s).
+	done := make(chan *ogdl.Node)
+	go func() { done <- d.Rows("select SLOW") }()
+	time.Sleep(20 * time.Millisecond)
+	start := time.Now()
+	cancel()
+	select {
+	case r := <-done:
+		if r != nil {
+			t.Errorf("cancelled Rows = %v, want nil", r)
+		}
+		if time.Since(start) > time.Second {
+			t.Errorf("cancelled after %v", time.Since(start))
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("query not cancelled")
+	}
+
+	// Ended before: not run, and said so in the log.
+	out := captureLog(func() {
+		if d.Row("select") != nil || d.Value("select") != nil {
+			t.Error("query after the end gave a result")
+		}
+	})
+	if !strings.Contains(out, "not run: context canceled") {
+		t.Errorf("log: %q", out)
+	}
+
+	// Exec still runs: a change the user sent is not cut off.
+	if err := d.Exec("update T set a = ?", 1); err != nil {
+		t.Errorf("Exec after the end: %v", err)
+	}
+
+	// Unknown names are logged, also on the bound connections.
+	out = captureLog(func() {
+		if _, ok := b.Member("nope"); ok {
+			t.Error("nope is a member")
+		}
+	})
+	if !strings.Contains(out, `unknown connection "nope"`) {
+		t.Errorf("log: %q", out)
+	}
+
+	// The connections themselves are not bound.
+	if r := c.Conn("one").Rows("select"); r == nil {
+		t.Error("unbound Rows failed")
 	}
 }
