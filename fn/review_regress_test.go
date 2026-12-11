@@ -287,3 +287,40 @@ func TestRepoDirectoryIndexShape(t *testing.T) {
 		t.Errorf("readme directory: listing %v, document %v", f.Data.Node("z.txt") != nil, f.Document != nil)
 	}
 }
+
+// A key that a data file does not have is a 404, in the file and in the data
+// view of a document.
+func TestMissingDataKeyIsNotFound(t *testing.T) {
+	root := writeTree(t, map[string]string{"d.ogdl": "title\n  Yeah!\n", "doc.md": "# Cap 1\n\nText.\n"})
+	for _, p := range []string{"d.ogdl/title", "doc/_/cap_1"} {
+		if err := New(root).Get(p); err != nil {
+			t.Errorf("Get(%s): %v", p, err)
+		}
+	}
+	for _, p := range []string{"d.ogdl/nope", "d/nope", "doc/_/nope"} {
+		wantNotFound(t, p, New(root).Get(p))
+	}
+}
+
+// A wildcard directory may be a symbolic link to a directory, and a '~' needs
+// a _tilde directory, not a file of that name.
+func TestWildcardThroughSymlinkAndTildeFile(t *testing.T) {
+	root := writeTree(t, map[string]string{
+		"shared/index.htm": "shared",
+		"x/keep.txt":       "k",
+		"y/_tilde":         "a file, not a directory",
+	})
+	if err := os.Symlink(filepath.Join(root, "shared"), filepath.Join(root, "x", "_id")); err != nil {
+		t.Skip(err)
+	}
+
+	f := New(root)
+	if err := f.Get("x/42"); err != nil {
+		t.Fatal(err)
+	}
+	if f.Params["id"] != "42" || string(f.Content) != "shared" {
+		t.Errorf("params %v content %q", f.Params, f.Content)
+	}
+
+	wantNotFound(t, "y/~/a", New(root).Get("y/~/a"))
+}

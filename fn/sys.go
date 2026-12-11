@@ -200,17 +200,7 @@ func (fn *FNode) stat(path string) (fs.FileInfo, error) {
 // TODO: should be fn.Root+fn.Path
 func (fn *FNode) dir() error {
 
-	// If io.FS is set as root, use io.ReadDir. Else use regular os.ReadDir
-
-	var dir []fs.DirEntry
-	var err error
-
-	if fn.RootFs != nil {
-		dir, err = fs.ReadDir(fn.RootFs, ioPathClean(fn.Path))
-	} else {
-		dir, err = os.ReadDir(fn.Path)
-	}
-
+	dir, err := fn.readDir()
 	if err != nil {
 		return err
 	}
@@ -255,35 +245,55 @@ func (fn *FNode) dir() error {
 	return nil
 }
 
-// dirType returns 'dir', 'svn', or 'git' for the path contained in fn.Path.
+// readDir lists the directory at fn.Path: names and types only, sorted by
+// name, without the lstat per entry that dir() needs for sizes and times.
+func (fn *FNode) readDir() ([]fs.DirEntry, error) {
+	if fn.RootFs != nil {
+		return fs.ReadDir(fn.RootFs, ioPathClean(fn.Path))
+	}
+	return os.ReadDir(fn.Path)
+}
+
+// isDirEntry reports whether an entry of the directory at fn.Path is a
+// directory, following a symbolic link as dir() does.
+func (fn *FNode) isDirEntry(e fs.DirEntry) bool {
+	if e.IsDir() {
+		return true
+	}
+	if e.Type()&fs.ModeSymlink == 0 {
+		return false
+	}
+	fi, err := fn.stat(fn.Path + "/" + e.Name())
+	return err == nil && fi.IsDir()
+}
+
+// dirType returns 'dir', 'svn', or 'git' for the directory at fn.Path.
 // fn is not affected.
 //
 // Repositories are recognised on the OS file system only: svnlook and git
 // read a path on disk, and an fs.FS path is not one. A directory in an
 // embedded tree that looked like a repository was handed to them with a path
 // relative to the process's working directory.
+//
+// The marker entries are looked up directly. Reading the whole directory to
+// find them cost a full listing for every directory on every request's path.
 func (fn *FNode) dirType() string {
 
 	if fn.RootFs != nil {
 		return "dir"
 	}
 
-	dir, err := os.ReadDir(fn.Path)
-	if err != nil {
-		return ""
-	}
-
-	names := make(map[string]bool, len(dir))
-	for _, f := range dir {
-		names[f.Name()] = true
+	has := func(name string) bool {
+		_, err := os.Lstat(fn.Path + "/" + name)
+		return err == nil
 	}
 
 	// SVN bare repo has both 'format' and 'hooks'.
-	if names["format"] && names["hooks"] {
+	if has("format") && has("hooks") {
 		return "svn"
 	}
 	// Git bare repo has 'HEAD', 'objects' and 'refs' ('hooks' is optional).
-	if names["HEAD"] && names["objects"] && names["refs"] {
+	if has("HEAD") && has("objects") && has("refs") {
 		return "git"
 	}
 	return "dir"
