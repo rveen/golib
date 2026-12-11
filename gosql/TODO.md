@@ -61,11 +61,12 @@ section).
   `Conns.Conn(name)` gives one to Go callers. Needs ogdl v2.3.0 (golib's
   go.mod raised to it; gserver and intranet already had it).
 - [x] Rows (was Query2) gives `columns`, `n` and `rows`; Row (was Query1);
-  Value (one value, e.g. a count). Query, Query2, Query1 and Conns.Exec stay
-  as deprecated forms that name the connection as their first argument.
+  Value (one value, e.g. a count).
 - [x] gserver plugin doc and test, intranet README, demo config and
   parts.htm use the new form.
-- [ ] Remove the deprecated forms once no template uses them.
+- [x] Removed the forms that named the connection as their first argument
+  (Query, Query2, Query1, Conns.Exec). No template used them any more;
+  trukeio/golib's erp test and gserver's plugin test moved to Conn.
 
 ## Db (sql.go), the old API
 

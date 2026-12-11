@@ -148,8 +148,8 @@ func TestConfigure(t *testing.T) {
 	}
 
 	// Reconfiguring with the same DSN keeps the pool; a changed DSN replaces it.
-	c.Query1("one", "select")
-	c.Query1("two", "select")
+	c.Conn("one").Row("select")
+	c.Conn("two").Row("select")
 	p1, p2 := c.conns["one"].db, c.conns["two"].db
 	c.Configure(parse(t, strings.Replace(testConfig, "dsn-two", "dsn-2", 1)).Node("sql"))
 	if c.conns["one"].db != p1 {
@@ -171,7 +171,7 @@ func TestConfigure(t *testing.T) {
 	if !closed {
 		t.Error("old pool of two was not closed")
 	}
-	if v := c.Query1("two", "select").Node("db").String(); v != "dsn-2" {
+	if v := c.Conn("two").Row("select").Node("db").String(); v != "dsn-2" {
 		t.Errorf("two now queries %q, want dsn-2", v)
 	}
 
@@ -185,24 +185,24 @@ func TestQueries(t *testing.T) {
 	c := NewConns(nil)
 	c.Add("one", "gosqlfake", "dsn-one", false)
 
-	r := c.Query2("one", "select ?", "x'y")
+	r := c.Conn("one").Rows("select ?", "x'y")
 	if got := r.Node("rows").Out[0].Node("arg").String(); got != "x'y" {
-		t.Errorf("Query2 arg = %q, want x'y", got)
+		t.Errorf("Rows arg = %q, want x'y", got)
 	}
 	if got := r.Node("columns").Out[1].ThisString(); got != "arg" {
-		t.Errorf("Query2 column = %q", got)
+		t.Errorf("Rows column = %q", got)
 	}
 
-	r = c.Query("one", "select ?", ogdl.FromString("C-00001"))
-	if got := r.Node("rows").Out[0].Out[1].ThisString(); got != "C-00001" {
-		t.Errorf("Query with node arg = %q, want C-00001", got)
+	r = c.Conn("one").Rows("select ?", ogdl.FromString("C-00001"))
+	if got := r.Node("rows").Out[0].Node("arg").String(); got != "C-00001" {
+		t.Errorf("Rows with node arg = %q, want C-00001", got)
 	}
 
-	if g := c.Query1("one", "select"); g.Node("db").String() != "dsn-one" {
-		t.Errorf("Query1 = %v", g)
+	if g := c.Conn("one").Row("select"); g.Node("db").String() != "dsn-one" {
+		t.Errorf("Row = %v", g)
 	}
 
-	if c.Query2("one", "FAIL") != nil || c.Query2("nope", "select") != nil || c.Query1("nope", "x") != nil {
+	if c.Conn("one").Rows("FAIL") != nil || c.Conn("nope").Rows("select") != nil || c.Conn("nope").Row("x") != nil {
 		t.Error("a failed query or an unknown connection should give nil")
 	}
 }
@@ -222,7 +222,7 @@ func TestConcurrent(t *testing.T) {
 			go func(name string, i int) {
 				defer wg.Done()
 				arg := fmt.Sprint(i)
-				r := c.Query2(name, "select ?", arg)
+				r := c.Conn(name).Rows("select ?", arg)
 				row := r.Node("rows").Out[0]
 				if db := row.Node("db").String(); db != "dsn-"+name {
 					errs <- fmt.Errorf("%s got rows of %s", name, db)
@@ -254,8 +254,7 @@ func TestColumnsWithoutRows(t *testing.T) {
 	c := NewConns(nil)
 	c.Add("one", "gosqlfake", "dsn-one", false)
 	for name, r := range map[string]*ogdl.Node{
-		"Query":  c.Query("one", "select EMPTY"),
-		"Query2": c.Query2("one", "select EMPTY"),
+		"Rows": c.Conn("one").Rows("select EMPTY"),
 	} {
 		if r == nil {
 			t.Fatalf("%s: nil", name)
@@ -267,24 +266,24 @@ func TestColumnsWithoutRows(t *testing.T) {
 			t.Errorf("%s: %d rows, want 0", name, n)
 		}
 	}
-	if c.Query1("one", "select EMPTY") != nil {
-		t.Error("Query1 without rows should give nil")
+	if c.Conn("one").Row("select EMPTY") != nil {
+		t.Error("Row without rows should give nil")
 	}
 }
 
-// A column name that occurs twice is logged by Query2 and Query1.
+// A column name that occurs twice is logged by Rows and Row.
 func TestDuplicateColumns(t *testing.T) {
 	c := NewConns(nil)
 	c.Add("one", "gosqlfake", "dsn-one", false)
 	for _, f := range []func(){
-		func() { c.Query2("one", "select DUP") },
-		func() { c.Query1("one", "select DUP") },
+		func() { c.Conn("one").Rows("select DUP") },
+		func() { c.Conn("one").Row("select DUP") },
 	} {
 		if out := captureLog(f); !strings.Contains(out, `column "db" occurs more than once`) {
 			t.Errorf("not logged: %q", out)
 		}
 	}
-	if out := captureLog(func() { c.Query2("one", "select") }); out != "" {
+	if out := captureLog(func() { c.Conn("one").Rows("select") }); out != "" {
 		t.Errorf("logged without duplicates: %q", out)
 	}
 }
@@ -300,7 +299,7 @@ func TestPoolConfig(t *testing.T) {
 	if p := c.conns["two"].pool; p != defaultPool {
 		t.Errorf("two (bad maxopen): %+v, want the default", p)
 	}
-	c.Query1("one", "select")
+	c.Conn("one").Row("select")
 	db := c.conns["one"].db
 	if n := db.Stats().MaxOpenConnections; n != 3 {
 		t.Errorf("open pool: max %d, want 3", n)
@@ -318,7 +317,7 @@ func TestExec(t *testing.T) {
 	// argument is its string value, a quote is kept as it is.
 	q := "update PartNotes set note = ? where code = ?"
 	out := captureLog(func() {
-		if err := c.Exec("one", q, "O'Brien's secret", ogdl.FromString("C-1")); err != nil {
+		if err := c.Conn("one").Exec(q, "O'Brien's secret", ogdl.FromString("C-1")); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -333,13 +332,13 @@ func TestExec(t *testing.T) {
 
 	// Refused: nothing reaches the database.
 	n := execCount()
-	if err := c.Exec("two", "delete from T"); !errors.Is(err, ErrNotWritable) {
+	if err := c.Conn("two").Exec("delete from T"); !errors.Is(err, ErrNotWritable) {
 		t.Errorf("read-only connection: %v", err)
 	}
-	if c.Exec("nope", "delete from T") == nil {
+	if c.Conn("nope").Exec("delete from T") == nil {
 		t.Error("unknown connection: accepted")
 	}
-	if c.Exec("one", "  ") == nil {
+	if c.Conn("one").Exec("  ") == nil {
 		t.Error("empty statement: accepted")
 	}
 	if execCount() != n {
@@ -416,8 +415,8 @@ func TestConn(t *testing.T) {
 		t.Errorf("unknown connection not logged: %q", out)
 	}
 	out = captureLog(func() {
-		if _, ok := c.Member("Query2"); ok {
-			t.Error("Query2 is a member")
+		if _, ok := c.Member("Close"); ok {
+			t.Error("Close is a member")
 		}
 	})
 	if out != "" {
