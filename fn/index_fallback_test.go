@@ -1,6 +1,8 @@
 package fn
 
 import (
+	"errors"
+	"io/fs"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -84,14 +86,14 @@ func TestDirectoryStillResolvesToItsIndex(t *testing.T) {
 }
 
 // The feature the fallback exists for: a path element with no extension
-// continues into the directory's index document. `docs/cap1` is a section of
-// `docs/index.md`, not a file called cap1.
+// continues into the directory's index document. `docs/handbook` is a section
+// of `docs/index.md`, not a file called handbook.
 func TestPathContinuesIntoTheIndexDocument(t *testing.T) {
 	root := siteRoot(t)
 
 	f := New(root)
-	if err := f.Get("docs/cap1"); err != nil {
-		t.Fatalf("Get(docs/cap1) = %v; want nil", err)
+	if err := f.Get("docs/handbook"); err != nil {
+		t.Fatalf("Get(docs/handbook) = %v; want nil", err)
 	}
 	if f.Type != "document" {
 		t.Fatalf("type = %s; want document", f.Type)
@@ -149,6 +151,27 @@ func TestNumberedDocumentPartStillResolves(t *testing.T) {
 	}
 	if filepath.Base(f.Path) != "index.md" {
 		t.Fatalf("path = %s; want the index document", f.Path)
+	}
+	if html := f.Document.Html(); !strings.Contains(html, "Numbered section") {
+		t.Fatalf("section 1.2 = %q", html)
+	}
+}
+
+// A section that the document does not have is a 404, like a file that is not
+// there. It used to answer with an empty document, served as an empty page.
+func TestMissingSectionIsNotFound(t *testing.T) {
+	root := siteRoot(t)
+
+	for _, p := range []string{"docs/cap1", "docs/handbook/nope", "docs/9.9", "docs/index.md/nope"} {
+		f := New(root)
+		err := f.Get(p)
+		if err == nil {
+			t.Errorf("Get(%s): no error, want a 404", p)
+			continue
+		}
+		if !errors.Is(err, fs.ErrNotExist) || !strings.HasPrefix(err.Error(), "404") {
+			t.Errorf("Get(%s) = %v, want a 404", p, err)
+		}
 	}
 }
 

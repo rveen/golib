@@ -56,15 +56,20 @@ func (fn *FNode) remainingPathDot() string { return fn.joinParts(".") }
 // Return the path as data. Start with fn.Content and process remaining
 // parts of path. If there are no remaining parts, the whole data file is returned.
 //
-// The file is what is loaded into fn.Content
-func (fn *FNode) data() {
+// The file is what is loaded into fn.Content. A path naming nothing in the
+// data is a 404, as a path naming no file is.
+func (fn *FNode) data() error {
 
 	fn.Data = ogdl.FromBytes(fn.Content)
 
 	path := fn.remainingPathDot()
 	if path != "" {
 		fn.Data = fn.Data.Lookup(path)
+		if fn.Data == nil {
+			return notFound("404 (no such part: " + fn.remainingPath() + ")")
+		}
 	}
+	return nil
 }
 
 // Return the path as a document. Start with fn.Content and process remaining
@@ -93,9 +98,18 @@ func (fn *FNode) document() error {
 		return nil
 	}
 
+	// A section or data key that is not there is a 404. Part used to return
+	// an empty document, served as an empty page with 200, so a mistyped or
+	// outdated section link looked like it had worked.
 	if data {
 		fn.Data = fn.Data.Lookup(path)
+		if fn.Data == nil {
+			return notFound("404 (no such part: " + fn.remainingPath() + ")")
+		}
 	} else {
+		if !fn.Document.HasPart(path) {
+			return notFound("404 (no such part: " + fn.remainingPath() + ")")
+		}
 		fn.Document = fn.Document.Part(path)
 	}
 	return nil

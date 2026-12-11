@@ -93,7 +93,7 @@ func (fn *FNode) vcsGet(path string, v vcs) error {
 			return err
 		}
 		if !fn.raw {
-			fn.data()
+			return fn.data()
 		}
 		return nil
 
@@ -108,7 +108,7 @@ func (fn *FNode) vcsGet(path string, v vcs) error {
 				return err
 			}
 		} else if fn.Type == "data" {
-			fn.data()
+			return fn.data()
 		}
 		return nil
 

@@ -53,7 +53,7 @@ Each was confirmed by running the package, not only by reading it.
 | 9 | Low | A directory in an embedded `fs.FS` that looked like a repository was handed to `svnlook`/`git` with a path relative to the working directory. | Fixed: repositories are recognised on disk only. |
 | 10 | Low | The library logged every SVN request (three lines per file). | Fixed: debug logging removed; two real degradations still log (missing commit messages, incomplete Git listing). |
 | 11 | Low | `fileType` was case-sensitive while the index choice is not: `README.MD` was chosen as the readme, then served raw. | Fixed. |
-| 12 | Low | A section that does not exist (`doc/no-such-section`) answers with an empty document and no error, so gserver serves an empty page with 200. | Open. |
+| 12 | Low | A section that does not exist (`doc/no-such-section`) answers with an empty document and no error, so gserver serves an empty page with 200. The same for a missing key in a data file. | Fixed: both are 404s. `document.HasPart` added (Part unchanged). |
 
 ### Found in gserver
 
@@ -64,13 +64,22 @@ Each was confirmed by running the package, not only by reading it.
 | Low | `Process` has no `"data_dir"` case (#6). | Gone with #6: fn no longer produces `*_dir` types. `urlBase` recognises a repository directory resolved to its index (gserver branch `repo-dir-shape`). |
 | Low | Interceptors got the shared `srv.Root`: a `Get` on it from a plugin changed it for every request at once. | Fixed on gserver branch `interceptor-root-copy`: each interceptor gets its own copy. |
 
-## Structure and performance (internal, not done)
+## Structure and performance
 
-- Each directory segment reads the whole directory (`dirType`) to look for
-  repository marker names; stat the 2–5 marker files instead. Each unmatched
-  segment calls `dir()`, which runs an lstat per entry just to find `_` names;
-  `DirEntry.Name()` and `IsDir()` give this without the lstat.
-- Each primitive (`file`, `stat`, `dir`) repeats an `if RootFs != nil` branch;
+- Done: repositories are detected by looking up their marker files, not by
+  reading every directory on the path. An unmatched segment scans names and
+  types only (`readDir`), and builds the full listing (an lstat per entry)
+  only when it falls back to the index. `~` checks for `_tilde` directly.
+  `BenchmarkGet`, 2,000-file directory, median of 3:
+
+  | Request | Before | After |
+  |---|---|---|
+  | Missing asset | 4.9 ms, 2.4 MB | 0.39 ms, 0.26 MB |
+  | Wildcard match | 5.5 ms | 0.45 ms |
+  | File in the directory | 0.53 ms | 4.3 µs |
+  | Deep path (5 levels) | 19.9 µs | 18.5 µs |
+
+- Not done, not needed now: each primitive (`file`, `stat`, `dir`) repeats an `if RootFs != nil` branch;
   a small internal backend interface removes the duplication.
 - `get()` is about 200 lines of returns inside a switch inside a loop.
   Split into step functions only alongside other work: the rules it encodes

@@ -1,6 +1,7 @@
 package fn
 
 import (
+	"io/fs"
 	"path/filepath"
 	"strings"
 	"unicode"
@@ -46,17 +47,7 @@ func (fn *FNode) get(path string, raw, noRead bool) error {
 		part := fn.parts[fn.n]
 
 		if part == "~" {
-			if err := fn.dir(); err != nil {
-				return err
-			}
-			found := false
-			for _, entry := range fn.Data.Out {
-				if entry.ThisString() == "_tilde" {
-					found = true
-					break
-				}
-			}
-			if !found {
+			if fi, err := fn.stat(fn.Path + "/_tilde"); err != nil || !fi.IsDir() {
 				return notFound("404")
 			}
 			if fn.Params == nil {
@@ -130,7 +121,7 @@ func (fn *FNode) get(path string, raw, noRead bool) error {
 			if !raw {
 				// Process remaining parts in data()
 				fn.n++
-				fn.data()
+				return fn.data()
 			}
 			return nil
 
@@ -143,12 +134,17 @@ func (fn *FNode) get(path string, raw, noRead bool) error {
 			// the item page with HTTP 200. A directory reached *without* a
 			// further segment still gets its index, from the "dir" case after
 			// this loop — that is where the fallback belongs.
+			//
+			// Only names and types are read here, not the full listing with
+			// an lstat per entry: in a large directory that was most of the
+			// cost of every request for a missing file.
 			fn.Path = savePath
-			if err := fn.dir(); err != nil {
+			entries, err := fn.readDir()
+			if err != nil {
 				return err
 			}
 
-			genericPart := fn.generic()
+			genericPart := fn.generic(entries)
 
 			if genericPart == "" {
 				// info() has already established that this element is not
@@ -169,6 +165,9 @@ func (fn *FNode) get(path string, raw, noRead bool) error {
 				// which is exactly what the cases above this one do with it.
 				if namesAFile(part) {
 					return notFound("404 (no such path: " + part + ")")
+				}
+				if err := fn.dir(); err != nil {
+					return err
 				}
 				indexPath := fn.Path
 				if !fn.index() || (fn.Type != "document" && fn.Type != "data") {
@@ -231,7 +230,7 @@ func (fn *FNode) processFile(raw, noRead bool) error {
 	case "document":
 		return fn.document()
 	case "data":
-		fn.data()
+		return fn.data()
 	}
 	return nil
 }
@@ -245,16 +244,12 @@ func (fn *FNode) processFile(raw, noRead bool) error {
 // swallow every unmatched sub-path: /item/{id}/typo resolved to
 // item/_id/_tilde, which returned 200 and a rendered page. A path that names
 // nothing must not look like it worked.
-func (fn *FNode) generic() string {
+func (fn *FNode) generic(entries []fs.DirEntry) string {
 
-	if fn.Data == nil {
-		return ""
-	}
+	for _, entry := range entries {
+		token := entry.Name()
 
-	for _, entry := range fn.Data.Out {
-		token := entry.ThisString()
-
-		if token == "_tilde" {
+		if token == "_tilde" || token[0] != '_' {
 			continue
 		}
 
@@ -262,24 +257,25 @@ func (fn *FNode) generic() string {
 		// partial included by templates) used to be taken for one: every
 		// unmatched segment beside it then failed with "open .../_header.htm:
 		// not a directory", an absolute path in place of a 404.
-		if token[0] == '_' && entry.Lookup("type").String() == "dir" {
-			if fn.Params == nil {
-				fn.Params = make(map[string]string)
-			}
-
-			fn.Type = "dir"
-
-			if strings.HasSuffix(token, "_end") {
-				fn.Params[token[1:len(token)-4]] = fn.remainingPath()
-				fn.parts[fn.n] = token
-				fn.n = len(fn.parts)
-				return token
-			} else {
-				fn.Params[token[1:]] = fn.parts[fn.n]
-				fn.parts[fn.n] = token
-				return token
-			}
+		if !fn.isDirEntry(entry) {
+			continue
 		}
+
+		if fn.Params == nil {
+			fn.Params = make(map[string]string)
+		}
+
+		fn.Type = "dir"
+
+		if strings.HasSuffix(token, "_end") {
+			fn.Params[token[1:len(token)-4]] = fn.remainingPath()
+			fn.parts[fn.n] = token
+			fn.n = len(fn.parts)
+			return token
+		}
+		fn.Params[token[1:]] = fn.parts[fn.n]
+		fn.parts[fn.n] = token
+		return token
 	}
 	return ""
 }

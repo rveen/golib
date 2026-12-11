@@ -178,8 +178,28 @@ func (doc *Document) HtmlNoHeader() string {
 	return sb.String()
 }
 
-// Part returns the part of the document indicated by the given path.
+// HasPart reports whether the document has the part indicated by the given
+// path, that is, whether Part(path) finds a section rather than returning an
+// empty document.
+func (doc *Document) HasPart(path string) bool {
+	part := doc.partNode(path)
+	return part != nil && part.Len() != 0
+}
+
+// Part returns the part of the document indicated by the given path, or an
+// empty document if there is no such part (see HasPart).
 func (doc *Document) Part(path string) *Document {
+
+	part := doc.partNode(path)
+	if part == nil || part.Len() == 0 {
+		return &Document{}
+	}
+	return doc.partFrom(part)
+}
+
+// partNode returns the entry of the given path in the index of parts,
+// building that index on first use.
+func (doc *Document) partNode(path string) *ogdl.Node {
 
 	// This assumes that the Doc is a constant (generated once)
 	if doc.parts == nil {
@@ -197,10 +217,10 @@ func (doc *Document) Part(path string) *Document {
 		doc.parts = eh.Graph()
 	}
 
-	part := doc.parts.Lookup(path)
-	if part == nil || part.Len() == 0 {
-		return &Document{}
-	}
+	return doc.parts.Lookup(path)
+}
+
+func (doc *Document) partFrom(part *ogdl.Node) *Document {
 
 	start := int(part.Lookup("_start").Int64())
 	level := int(part.Lookup("_level").Int64())
