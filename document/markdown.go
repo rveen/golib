@@ -228,12 +228,12 @@ func table(p *parser.Parser) {
 
 		s = strings.TrimSpace(s)
 
-		// Clean the last | because of strings.Split behavior
-		if len(s) > 0 && s[len(s)-1] == '|' {
+		// Clean the last | because of the split
+		if len(s) > 0 && s[len(s)-1] == '|' && !strings.HasSuffix(s, "\\|") {
 			s = s[:len(s)-1]
 		}
 
-		ff := strings.Split(s, "|")
+		ff := splitCells(s)
 		for i, f := range ff {
 			ff[i] = strings.TrimSpace(f)
 		}
@@ -289,6 +289,31 @@ func table(p *parser.Parser) {
 		p.Emit("!hrow")
 	}
 	p.Dec()
+}
+
+// splitCells splits a table row at its '|'s, but not at one inside math
+// ($|x|$) or escaped with a backslash (\|, which the cell shows as '|').
+func splitCells(s string) []string {
+	var cells []string
+	from := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			if i+1 < len(s) && isASCIIPunct(s[i+1]) {
+				i++
+			}
+		case '$':
+			if _, _, end := mathAt(s, i); end > 0 {
+				i = end - 1
+			} else if strings.HasPrefix(s[i:], "$$") {
+				i++
+			}
+		case '|':
+			cells = append(cells, s[from:i])
+			from = i + 1
+		}
+	}
+	return append(cells, s[from:])
 }
 
 // isSeparatorRow reports whether s (a table line without its leading '|') is

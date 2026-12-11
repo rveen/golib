@@ -386,6 +386,8 @@ func (doc *Document) blockToHtml(n *ogdl.Node, sb *strings.Builder) bool {
 		tableToHtml(n, sb)
 	case "!hr":
 		sb.WriteString("<hr>\n")
+	case "!math":
+		sb.WriteString("<div class=\"math display\">\\[" + mathEscaper.Replace(nodeText(n)) + "\\]</div>\n")
 	case "!var":
 		sb.WriteString(variable(n.String(), doc.Context))
 	case "!g":
