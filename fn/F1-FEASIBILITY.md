@@ -15,8 +15,9 @@ close to Git's, which `fn`'s repository layer already serves.
 
 One precondition decides how much of F1's access control carries over:
 **gserver's users and groups must be F1's principals** (`user:<name>`,
-`group:<name>`). If they are, F1's rules apply exactly per user. If not, all
-gserver users read as one fixed principal, as with SVN and Git today.
+`group:<name>`). **Decided: they are** (setting 1, see "Decisions"), so F1's
+rules apply per gserver user. That needs gserver to read users' groups at
+login and one agreed spelling of group names.
 
 Estimate: about 1 to 1.5 weeks in F1 (read-only mode, the package, tests
 while the server writes and collects garbage) and about a week in golib and
@@ -212,16 +213,48 @@ binary grows by the size of SQLite mainly.
 2. **fn:** the `f1` backend, detection, the principal on `FNode`, kept
    repositories, tests against a namespace created by `f1d` in a temporary
    data directory (about a week, with step 3).
-3. **gserver:** setting the principal and groups from the session, and
-   streaming in the static handler.
+3. **gserver:** groups read at LDAP login and kept in the session; the
+   principal and groups set on each `FNode` from the session; streaming in
+   the static handler.
 4. Later, only if needed: the HTTP implementation of the same interface, for
    F1 on another host.
 
-## Decisions needed
+## Decisions
 
-1. Identity setting: shared directory (1), users only (2), or one fixed
-   principal (3).
-2. Whether gserver runs as the same OS user (or group) as `f1d`, which
-   setting 1 and 2 require.
-3. Whether streaming is part of the first version (recommended: F1 is made
+### Decided (2026-12-11): identity setting 1, shared users and groups
+
+gserver and F1 share users and groups, and F1's access rules apply per
+gserver user. What this requires:
+
+- **gserver must know each user's groups.** Today no login method keeps
+  them: the LDAP method only checks one `require_group`. The LDAP login
+  reads the user's groups once, at login, nested groups included (the
+  `tokenGroups` attribute, or `memberOf` with the in-chain matching rule
+  gserver already uses), and keeps them in the session. That is the one
+  gserver change setting 1 adds.
+- **One spelling of group names on both sides.** F1 takes groups from the
+  OIDC token's group claim; gserver would take them from LDAP. They must
+  produce the same strings, or group rules silently stop matching:
+  - Agree on the group's short name (`cn`, or `sAMAccountName` in Active
+    Directory), written `group:<name>`.
+  - On the identity provider, configure the group claim to emit that name:
+    Keycloak's group mapper without the full path (it emits `/eng` by
+    default); Microsoft Entra ID set to emit `sAMAccountName` for groups
+    synchronised from Active Directory (it emits object IDs by default,
+    and cloud-only groups have no such name).
+  - User names likewise: F1's `principal_claim` must give the name gserver
+    logs users in with (for example `preferred_username` or
+    `samaccountname`, not the default `sub`), with the same treatment of
+    case and of a `@domain` suffix (gserver's `strip_domain`).
+- **Users of gserver's other login methods** (htaccess, SQL) have no
+  groups from the directory. They map to `user:<name>` and get only rules
+  written for users, unless they are F1 local users with stored groups.
+- **A test that pins the convention**: one user, one group, the same
+  `allow` written in F1 for the group, checked through gserver.
+
+### Still open
+
+1. Whether gserver runs as the same OS user (or group) as `f1d`, which
+   reading `server.db` for the access rules requires.
+2. Whether streaming is part of the first version (recommended: F1 is made
    for large files).
