@@ -8,10 +8,16 @@ import (
 	"unicode/utf8"
 )
 
-// Inline elements. Code spans, backslash escapes, images, links and raw HTML
-// tags are replaced by placeholders first, so that emphasis is never looked
-// for inside them (an '_' in a URL, a '*' in code). Emphasis follows the
-// CommonMark rules for delimiter runs of '*' and '_'.
+// Inline elements. Code spans, math, backslash escapes, images, links and raw
+// HTML tags are replaced by placeholders first, so that emphasis is never
+// looked for inside them (an '_' in a URL, a '*' in code, a subscript in a
+// formula). Emphasis follows the CommonMark rules for delimiter runs of '*'
+// and '_'.
+//
+// Math is written as in Pandoc (tex_math_dollars): $…$ inline, $$…$$
+// display. It is sent to the page as TeX between \( \) or \[ \], in a span
+// of class "math inline" or "math display", for a script in the page (Temml,
+// MathJax) to typeset.
 
 var (
 	tagRe    = regexp.MustCompile(`^(?:</?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?/?>|<!--[\s\S]*?-->)`)
@@ -46,8 +52,11 @@ func (x *inlineState) restore(s string) string {
 
 func inLine(s string) string {
 	x := &inlineState{}
+	return x.inline(x.codeAndMath(s))
+}
 
-	s = x.codeSpans(s)
+// inline renders s once its code spans and math are held.
+func (x *inlineState) inline(s string) string {
 	s = x.escapes(s)
 
 	s = strings.ReplaceAll(s, "___?", x.hold("<input class='form-control' type='text'/>"))
@@ -110,10 +119,12 @@ func anchorTag(dest string) string {
 	return tag + ">"
 }
 
-// codeSpans replaces `code` (any number of backticks, closed by the same
-// number) by placeholders.
-func (x *inlineState) codeSpans(s string) string {
-	if !strings.Contains(s, "`") {
+// codeAndMath replaces code spans (`code`: any number of backticks, closed
+// by the same number) and math ($…$, $$…$$) by placeholders, whichever opens
+// first. A backslash and the ASCII punctuation after it are left for
+// escapes(): \` and \$ open nothing.
+func (x *inlineState) codeAndMath(s string) string {
+	if !strings.ContainsAny(s, "`$") {
 		return s
 	}
 	var b strings.Builder
@@ -127,9 +138,22 @@ func (x *inlineState) codeSpans(s string) string {
 
 	for i := 0; i < len(s); {
 		c := s[i]
-		if c == '\\' && i+1 < len(s) && s[i+1] == '`' {
-			b.WriteString("\\`") // escaped, left for escapes()
+		if c == '\\' && i+1 < len(s) && isASCIIPunct(s[i+1]) {
+			b.WriteString(s[i : i+2]) // escaped, left for escapes()
 			i += 2
+			continue
+		}
+		if c == '$' {
+			if tex, display, end := mathAt(s, i); end > 0 {
+				b.WriteString(x.hold(mathHTML(tex, display)))
+				i = end
+			} else if strings.HasPrefix(s[i:], "$$") {
+				b.WriteString("$$")
+				i += 2
+			} else {
+				b.WriteByte(c)
+				i++
+			}
 			continue
 		}
 		if c != '`' {
@@ -164,6 +188,68 @@ func (x *inlineState) codeSpans(s string) string {
 		i = end + n
 	}
 	return b.String()
+}
+
+// mathAt reads the math that starts with the '$' at s[i]: its TeX, whether it
+// is display math, and the index just past the closing delimiter, or 0 when
+// there is none. Inside, a backslash escapes the next character (\$ closes
+// nothing).
+//
+// $$…$$ is display math, with any TeX between, spaces included. In $…$ the
+// opening '$' must be followed by a non-space, and the closing one preceded
+// by a non-space and not followed by a digit, so that "$20 and $30" is text.
+func mathAt(s string, i int) (tex string, display bool, end int) {
+	if strings.HasPrefix(s[i:], "$$") {
+		if j := closingDollars(s, i+2); j >= 0 && strings.TrimSpace(s[i+2:j]) != "" {
+			return s[i+2 : j], true, j + 2
+		}
+		return "", false, 0
+	}
+	if i+1 >= len(s) || isSpaceByte(s[i+1]) {
+		return "", false, 0
+	}
+	for j := i + 1; j < len(s); j++ {
+		switch s[j] {
+		case '\\':
+			j++
+		case '$':
+			if !isSpaceByte(s[j-1]) && (j+1 == len(s) || s[j+1] < '0' || s[j+1] > '9') {
+				return s[i+1 : j], false, j + 1
+			}
+		}
+	}
+	return "", false, 0
+}
+
+// closingDollars returns the index of the first "$$" in s from i on that is
+// not escaped by a backslash, or -1.
+func closingDollars(s string, i int) int {
+	for j := i; j+1 < len(s); j++ {
+		switch {
+		case s[j] == '\\':
+			j++
+		case s[j] == '$' && s[j+1] == '$':
+			return j
+		}
+	}
+	return -1
+}
+
+func isSpaceByte(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+var mathEscaper = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+
+// mathHTML is the TeX as the page gets it: between \( \) or \[ \], escaped
+// for HTML, in a span of class "math inline" or "math display" (as Pandoc
+// writes it for MathJax).
+func mathHTML(tex string, display bool) string {
+	tex = mathEscaper.Replace(tex)
+	if display {
+		return `<span class="math display">\[` + tex + `\]</span>`
+	}
+	return `<span class="math inline">\(` + tex + `\)</span>`
 }
 
 // escapes replaces a backslash followed by ASCII punctuation by that
@@ -337,8 +423,11 @@ func emphasis(s string) string {
 
 // paraInline renders the text of a paragraph: hard line breaks (two or more
 // trailing spaces, or a backslash, at the end of a line), then inline
-// elements.
+// elements. Code spans and math are held first: a line break inside them is
+// not a hard break.
 func paraInline(s string) string {
+	x := &inlineState{}
+	s = x.codeAndMath(s)
 	lines := strings.Split(s, "\n")
 	for i := 0; i < len(lines)-1; i++ {
 		l := lines[i]
@@ -352,5 +441,5 @@ func paraInline(s string) string {
 			lines[i] = strings.TrimRight(l, " ")
 		}
 	}
-	return inLine(strings.Join(lines, "\n"))
+	return x.inline(strings.Join(lines, "\n"))
 }

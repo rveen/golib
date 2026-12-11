@@ -17,6 +17,7 @@ package document
 //	!q      blocks...
 //	!ul     !li blocks... | !loose
 //	!ol     [!start N] !li blocks... | !loose
+//	!math   tex
 
 import (
 	"bytes"
@@ -39,6 +40,7 @@ const (
 	kBullet
 	kOrdered
 	kTable
+	kMath
 )
 
 // block parses one block at p.Ix. It returns false at the end of the input.
@@ -88,6 +90,10 @@ func block(p *parser.Parser) bool {
 	case kTable:
 		skipIndent(p)
 		table(p)
+	case kMath:
+		if !mathBlock(p) {
+			paragraph(p, "!p", "")
+		}
 	default:
 		if !ttable(p) {
 			paragraph(p, "!p", "")
@@ -181,6 +187,8 @@ func classify(l string) lineKind {
 		return kQuote
 	case t[0] == '|':
 		return kTable
+	case isMathOpen(t):
+		return kMath
 	}
 	if m, ok := listMarker(e); ok {
 		if m.ordered {
@@ -195,7 +203,7 @@ func classify(l string) lineKind {
 // line is not a lazy continuation of the paragraph).
 func interrupts(l string) bool {
 	switch classify(l) {
-	case kBlank, kHeader, kFence, kQuote, kHR, kTable:
+	case kBlank, kHeader, kFence, kQuote, kHR, kTable, kMath:
 		return true
 	case kBullet:
 		m, _ := listMarker(expandLead(l))
@@ -241,6 +249,75 @@ func isATX(t string) bool {
 		n++
 	}
 	return n == len(t) || t[n] == ' ' || t[n] == '\t'
+}
+
+// isMathOpen: "$$" at the start of the line, either not closed on the line
+// or closed at its end. "$$x$$ and more" is a paragraph.
+func isMathOpen(t string) bool {
+	if !strings.HasPrefix(t, "$$") {
+		return false
+	}
+	end := closingDollars(t, 2)
+	return end < 0 || isBlank(t[end+2:])
+}
+
+// mathLines looks at the display math opened by the "$$" line at p.Ix: how
+// many lines it takes, up to and including the one with the closing "$$",
+// and whether that line ends there (a block) or goes on with text. n is 0
+// when nothing closes it before a blank line or the end of the input. It
+// reads nothing.
+func mathLines(p *parser.Parser) (n int, block bool) {
+	start := p.Ix
+	defer func() { p.Ix = start }()
+
+	l, next, _ := peekLine(p)
+	body := strings.TrimLeft(l, " \t")[2:]
+	for n = 1; ; n++ {
+		if end := closingDollars(body, 0); end >= 0 {
+			return n, isBlank(body[end+2:])
+		}
+		p.Ix = next
+		l, next2, ok := peekLine(p)
+		if !ok || isBlank(l) {
+			return 0, false
+		}
+		body, next = l, next2
+	}
+}
+
+// mathBlock reads display math from a line starting with "$$" to the "$$"
+// that closes it at the end of a line. As in a fenced block, the lines
+// between are not Markdown: a line starting with '-', '+', '>' or '|' is
+// part of the formula. When there is no such block it returns false having
+// read nothing.
+//
+// Output format:
+//
+//	!math
+//	  "TeX"
+func mathBlock(p *parser.Parser) bool {
+	n, block := mathLines(p)
+	if !block {
+		return false
+	}
+	start := p.Ix
+	lines := make([]string, 0, n)
+	for ; n > 0; n-- {
+		l, next, _ := peekLine(p)
+		lines = append(lines, l)
+		p.Ix = next
+	}
+	tex := strings.TrimLeft(strings.Join(lines, "\n"), " \t")[2:]
+	tex = tex[:closingDollars(tex, 0)]
+	if isBlank(tex) {
+		p.Ix = start
+		return false
+	}
+	p.Emit("!math")
+	p.Inc()
+	p.Emit(tex)
+	p.Dec()
+	return true
 }
 
 // setextLevel returns '1' or '2' if l is a setext header underline (a line of
@@ -329,16 +406,31 @@ func emitHeader(p *parser.Parser, lv byte, s string) {
 
 // paragraph reads lines until a blank line or a line that starts another
 // block. A line of '=' or '-' under it turns it into a (setext) header.
+//
+// A "$$" line starts another block only when its formula is a block of its
+// own (mathBlock). Display math closed with text after it is part of the
+// paragraph, all its lines; one that is not closed is text.
 func paragraph(p *parser.Parser, head, pre string) {
 
 	var lines []string
+	take := 0 // lines of display math still to take as they are
 
 	for first := true; ; first = false {
 		l, next, ok := peekLine(p)
 		if !ok || isBlank(l) {
 			break
 		}
-		if !first {
+		math := false
+		if take == 0 && classify(l) == kMath {
+			n, block := mathLines(p)
+			if block && !first {
+				break
+			}
+			take, math = n, true
+		}
+		if take > 0 {
+			take--
+		} else if !first && !math {
 			if lv := setextLevel(l); lv != 0 && head == "!p" {
 				p.Ix = next
 				emitHeader(p, lv, strings.TrimSpace(strings.Join(lines, "\n")))

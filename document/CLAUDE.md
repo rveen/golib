@@ -33,7 +33,7 @@ Markdown string
 
 - **`Document`** (`document.go`) — the public API. Contains `g *ogdl.Graph` (the parsed tree) and `parts *ogdl.Graph` (cached header sections). Main methods: `New`, `Html`, `HtmlWithLinks`, `Data`, `Structure`, `Part`, `CompareStructure`.
 - **`blocks.go`** — block-level parser, line based, CommonMark rules for headers (ATX and setext), thematic breaks, paragraphs (what may interrupt them), lists and block quotes. Quotes and list items are containers: their lines are parsed as a sub-document (`subBlocks`) and grafted below the container node.
-- **`inline.go`** — `inLine()`: code spans, backslash escapes, images, links and raw HTML go to placeholders first; then CommonMark emphasis (`*`/`_` delimiter runs, flanking, rule of 3) and `~~strike~~`. `paraInline()` adds hard line breaks.
+- **`inline.go`** — `inLine()`: code spans and math (`codeAndMath`, one scan, whichever opens first), backslash escapes, images, links and raw HTML go to placeholders first; then CommonMark emphasis (`*`/`_` delimiter runs, flanking, rule of 3) and `~~strike~~`. `paraInline()` holds code and math, then adds hard line breaks.
 - **`markdown.go`** — the dialect's extensions: header attributes, definitions, commands, CSV/TOON/pipe tables, fenced code, data blocks.
 - **`html.go`** — walks the OGDL graph and renders each node type to HTML. `headerToHtml`, `listToHtml`, `tableToHtml`, `textToHtml`, `codeToHtml`.
 - **`data.go`** — extracts structured data from the graph: headers become hierarchical keys, tables become key-value structures.
@@ -55,6 +55,7 @@ Markdown string
 | `!tb`    | Table |
 | `!var`   | Variable substitution |
 | `!g`     | Embedded OGDL data block |
+| `!math`  | Display math block (`$$` … `$$` lines; child: the TeX) |
 
 ### Extended markdown syntax
 
@@ -67,6 +68,8 @@ Standard (CommonMark) for headers, `---`/`***`/`___` rules, paragraphs, emphasis
 - Tables: `|` rows, `|---|` separator, `||` for column-header variant
 - Commands on their own line, starting a block: `.csv [hrow|hcol|hboth]`, `.var EXPR`, `.bp`
 - Inline OGDL data blocks delimited by `{` / `}`
+- Math, as Pandoc's `tex_math_dollars`: `$…$` inline (no space after the opening `$` or before the closing one, no digit right after it: `$20 and $30` is text), `$$…$$` display; `\$` is a literal dollar. Emphasis, links and escapes are not looked for inside. Rendered as TeX for a script in the page (Temml, MathJax): `<span class="math inline">\(…\)</span>`, `<span class="math display">\[…\]</span>`, HTML-escaped. A line starting with `$$` whose formula ends with `$$` at the end of a line is a `!math` block, read like a fence (its lines are not Markdown) and rendered `<div class="math display">\[…\]</div>`; closed with text after it, the formula is part of the paragraph; unclosed, it is text
+- Table cells are not split at a `|` inside `$…$` or at `\|` (a literal `|`)
 - `:`, `.` and `{` start a block only in the first column after a blank line or another block; inside a paragraph they are text
 
 ### Notes
