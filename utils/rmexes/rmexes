@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+#
+# rmexes - find Linux executables (ELF binaries) under a directory and
+# remove them.
+#
+# A file counts as a Linux executable when it starts with the ELF magic
+# number and its ELF type is EXEC or DYN (DYN covers position-independent
+# executables). Shared libraries (*.so, *.so.N) are DYN too, so they are
+# kept unless -a is given. Object files (.o) and core dumps are only removed
+# with -a. Symbolic links are never followed or removed.
+#
+# Usage: rmexes [-n|--dry-run] [-a] DIR
+#
+#   -n, --dry-run   show what would be removed, change nothing
+#   -a, --all       remove every ELF file: also shared libraries,
+#                   object files and core dumps
+#   -h, --help      show this help
+
+set -euo pipefail
+
+DRYRUN=0
+ALL=0
+
+usage() {
+    sed -n '2,/^$/s/^# \{0,1\}//p' "$0"
+    exit "${1:-0}"
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -n|--dry-run) DRYRUN=1; shift ;;
+        -a|--all) ALL=1; shift ;;
+        -h|--help) usage 0 ;;
+        --) shift; break ;;
+        -*) echo "unknown option: $1" >&2; usage 1 ;;
+        *) break ;;
+    esac
+done
+
+[ $# -eq 1 ] || usage 1
+DIR=$1
+[ -d "$DIR" ] || { echo "not a directory: $DIR" >&2; exit 1; }
+
+# Prints the ELF type of a file (1 REL, 2 EXEC, 3 DYN, 4 CORE), or nothing if
+# it is not an ELF file.
+elf_type() {
+    local b
+    # The first 18 bytes: magic (0-3), byte order (5), e_type (16-17).
+    b=($(od -An -tu1 -N18 -- "$1" 2>/dev/null)) || return 0
+    [ "${#b[@]}" -eq 18 ] || return 0
+    [ "${b[0]}" -eq 127 ] && [ "${b[1]}" -eq 69 ] &&
+        [ "${b[2]}" -eq 76 ] && [ "${b[3]}" -eq 70 ] || return 0
+    if [ "${b[5]}" -eq 2 ]; then
+        echo $(( b[16] * 256 + b[17] ))   # big endian
+    else
+        echo $(( b[17] * 256 + b[16] ))   # little endian
+    fi
+}
+
+removed=0 errors=0
+
+while IFS= read -r -d '' f; do
+    t=$(elf_type "$f")
+    [ -n "$t" ] || continue
+
+    if [ "$ALL" -eq 0 ]; then
+        case "$t" in 2|3) ;; *) continue ;; esac
+        case "${f##*/}" in *.so|*.so.*) continue ;; esac
+    fi
+
+    if [ "$DRYRUN" -eq 1 ]; then
+        echo "would remove: $f"
+        removed=$((removed + 1))
+    elif rm -f -- "$f"; then
+        echo "removed: $f"
+        removed=$((removed + 1))
+    else
+        echo "error: cannot remove $f" >&2
+        errors=$((errors + 1))
+    fi
+done < <(find "$DIR" -type f -size +17c -print0)
+
+echo "----"
+if [ "$DRYRUN" -eq 1 ]; then
+    echo "dry run: $removed to remove"
+else
+    echo "$removed removed, $errors errors"
+fi
